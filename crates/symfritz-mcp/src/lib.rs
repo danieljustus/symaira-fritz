@@ -1071,12 +1071,15 @@ fn send_json<W: Write>(writer: &Arc<Mutex<W>>, mode: Mode, value: Value) {
     let _ = writer.flush();
 }
 
-/// Pretty JSON serialization used by the nine symfritz handlers.
+/// Compact JSON serialization used by the nine symfritz handlers.
+///
+/// MCP results are read by language models, so indentation would only add
+/// tokens without adding information.
 pub fn to_json(value: &Value) -> Result<String, serde_json::Error> {
     if let Value::String(text) = value {
         return Ok(text.clone());
     }
-    serde_json::to_string_pretty(value)
+    serde_json::to_string(value)
 }
 
 /// A compact, reusable fake capability implementation helper for downstream
@@ -1244,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_success_is_indented_text_and_failure_is_tool_error() {
+    fn tool_success_is_compact_text_and_failure_is_tool_error() {
         let input = framed(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}}"#,
         );
@@ -1254,7 +1257,8 @@ mod tests {
             .unwrap();
         let response = body(&output);
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("\n  \"ok\": true"));
+        assert!(text.contains("\"ok\":true"));
+        assert!(!text.contains('\n'));
         assert_eq!(response["result"]["isError"], false);
 
         let input = framed(

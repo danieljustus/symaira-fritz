@@ -1816,7 +1816,7 @@ struct McpStatusError {
 
 fn mcp_serialized<T: Serialize>(value: &T) -> serde_json::Value {
     serde_json::Value::String(
-        serde_json::to_string_pretty(value).expect("MCP backend output is serializable"),
+        serde_json::to_string(value).expect("MCP backend output is serializable"),
     )
 }
 
@@ -3442,7 +3442,7 @@ mod mcp_output_tests {
     }
 
     #[test]
-    fn production_backend_models_match_go_to_json_names_and_bytes() {
+    fn production_backend_models_keep_go_json_names_as_compact_text() {
         let status = Status {
             model_name: "FRITZ!Box 7590".to_owned(),
             firmware_version: "7.57".to_owned(),
@@ -3455,7 +3455,7 @@ mod mcp_output_tests {
         };
         assert_eq!(
             render(mcp_status_value(&status)),
-            "{\n  \"ModelName\": \"FRITZ!Box 7590\",\n  \"FirmwareVersion\": \"7.57\",\n  \"ExternalIP\": \"203.0.113.1\",\n  \"ConnectionState\": \"Connected\",\n  \"Uptime\": \"3600\",\n  \"UpdateAvailable\": \"\",\n  \"Partial\": false,\n  \"Errors\": null\n}"
+            "{\"ModelName\":\"FRITZ!Box 7590\",\"FirmwareVersion\":\"7.57\",\"ExternalIP\":\"203.0.113.1\",\"ConnectionState\":\"Connected\",\"Uptime\":\"3600\",\"UpdateAvailable\":\"\",\"Partial\":false,\"Errors\":null}"
         );
 
         let host = Host {
@@ -3469,7 +3469,7 @@ mod mcp_output_tests {
         };
         assert_eq!(
             render(mcp_serialized(&host)),
-            "{\n  \"name\": \"my-host\",\n  \"ip\": \"192.168.178.20\",\n  \"mac\": \"00:11:22:33:44:55\",\n  \"active\": true,\n  \"interface_type\": \"Ethernet\",\n  \"address_source\": \"DHCP\",\n  \"lease_time_remaining\": 120\n}"
+            "{\"name\":\"my-host\",\"ip\":\"192.168.178.20\",\"mac\":\"00:11:22:33:44:55\",\"active\":true,\"interface_type\":\"Ethernet\",\"address_source\":\"DHCP\",\"lease_time_remaining\":120}"
         );
 
         let diagnosis = Diagnosis {
@@ -3485,7 +3485,7 @@ mod mcp_output_tests {
         };
         assert_eq!(
             render(mcp_serialized(&diagnosis)),
-            "{\n  \"ref\": \"my-host\",\n  \"host\": {\n    \"name\": \"my-host\",\n    \"ip\": \"192.168.178.20\",\n    \"mac\": \"00:11:22:33:44:55\",\n    \"active\": true,\n    \"interface_type\": \"Ethernet\",\n    \"address_source\": \"DHCP\",\n    \"lease_time_remaining\": 120\n  },\n  \"target\": \"192.168.178.20\",\n  \"checks\": [\n    {\n      \"name\": \"Host active\",\n      \"status\": \"ok\"\n    }\n  ],\n  \"ok\": true\n}"
+            "{\"ref\":\"my-host\",\"host\":{\"name\":\"my-host\",\"ip\":\"192.168.178.20\",\"mac\":\"00:11:22:33:44:55\",\"active\":true,\"interface_type\":\"Ethernet\",\"address_source\":\"DHCP\",\"lease_time_remaining\":120},\"target\":\"192.168.178.20\",\"checks\":[{\"name\":\"Host active\",\"status\":\"ok\"}],\"ok\":true}"
         );
 
         let mesh = symfritz_tr064::MeshTopology {
@@ -3494,7 +3494,7 @@ mod mcp_output_tests {
         };
         assert_eq!(
             render(mcp_serialized(&mesh)),
-            "{\n  \"schema_version\": \"1\",\n  \"nodes\": []\n}"
+            "{\"schema_version\":\"1\",\"nodes\":[]}"
         );
         let wlan = WlanClient {
             radio_index: 1,
@@ -3506,16 +3506,16 @@ mod mcp_output_tests {
         };
         assert_eq!(
             render(mcp_serialized(&vec![wlan])),
-            "[\n  {\n    \"radio_index\": 1,\n    \"mac\": \"00:11:22:33:44:55\",\n    \"ip\": \"192.168.178.20\",\n    \"signal_strength\": \"80\",\n    \"speed\": \"866\",\n    \"authorized\": true\n  }\n]"
+            "[{\"radio_index\":1,\"mac\":\"00:11:22:33:44:55\",\"ip\":\"192.168.178.20\",\"signal_strength\":\"80\",\"speed\":\"866\",\"authorized\":true}]"
         );
 
         assert_eq!(
             render(serde_json::json!({"woke": "00:11:22:33:44:55"})),
-            "{\n  \"woke\": \"00:11:22:33:44:55\"\n}"
+            "{\"woke\":\"00:11:22:33:44:55\"}"
         );
         assert_eq!(
             render(serde_json::json!({"ain": "123", "on": true})),
-            "{\n  \"ain\": \"123\",\n  \"on\": true\n}"
+            "{\"ain\":\"123\",\"on\":true}"
         );
     }
 
@@ -3551,9 +3551,9 @@ mod mcp_output_tests {
             },
         };
         let rendered = render(serde_json::to_value(AhaDeviceOutput::from(&device)).unwrap());
-        assert!(rendered.contains("\"Identifier\": \"123\""));
-        assert!(rendered.contains("\"PowerMeter\": {"));
-        assert!(rendered.contains("\"NextChange\": {"));
+        assert!(rendered.contains("\"Identifier\":\"123\""));
+        assert!(rendered.contains("\"PowerMeter\":{"));
+        assert!(rendered.contains("\"NextChange\":{"));
         assert!(!rendered.contains("identifier"));
         assert!(!rendered.contains("power_meter"));
     }

@@ -58,7 +58,7 @@ binaries as black boxes.
    fallback with port rewriting.
 6. SOAP/XML parsing is namespace-agnostic and accepts empty action responses.
 7. `data.lua` remains explicitly best-effort and FRITZ!OS-version-fragile.
-8. MCP tool content is an indented JSON string, not a raw object.
+8. MCP tool content is a compact JSON string, not a raw object.
 9. Config and pin-store paths, modes, overwrite behavior, and precedence are
    observable contracts.
 
