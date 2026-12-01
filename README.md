@@ -233,7 +233,8 @@ action the box advertises.
 ## MCP server
 
 `symfritz mcp` starts a stdio MCP server that exposes the FRITZ!Box capabilities
-to AI agents such as Hermes.
+to AI agents such as Hermes. Tool results are returned as compact JSON text to
+keep the token cost for the calling model low.
 
 ### Registering in Hermes
 
