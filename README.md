@@ -6,6 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/danieljustus/symaira-fritz)](https://github.com/danieljustus/symaira-fritz/releases/latest)
 [![License](https://img.shields.io/github/license/danieljustus/symaira-fritz)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.98-orange.svg)](rust-toolchain.toml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/danieljustus/symaira-fritz/badge)](https://scorecard.dev/viewer/?uri=github.com/danieljustus/symaira-fritz)
 
 ![Symaira Fritz](docs/assets/social-preview.png)
 
