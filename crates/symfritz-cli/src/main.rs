@@ -2372,6 +2372,46 @@ mod tests {
     }
 
     #[test]
+    fn every_mcp_tool_returns_a_tool_error_without_credentials() {
+        use symfritz_mcp::Capabilities;
+
+        fn locked_vault() -> Result<super::FritzMcpCapabilities, HandlerError> {
+            Err(HandlerError::config(
+                "could not resolve password: helper session locked",
+            ))
+        }
+
+        let mut lazy = super::LazyFritzMcp::new(locked_vault);
+        let results = [
+            lazy.firmware_status(),
+            lazy.firmware_check(),
+            lazy.firmware_install(true),
+            lazy.status(),
+            lazy.host_list(true),
+            lazy.host_get(Some("nas"), None, None),
+            lazy.diagnose("nas", &[22]),
+            lazy.mesh(),
+            lazy.wlan_clients(),
+            lazy.wake_on_lan(None, Some("00:11:22:33:44:55")),
+            lazy.home_list(),
+            lazy.home_switch("12345 6789012", true),
+        ];
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(error.contains("symvault unlock"), "{error}");
+            assert!(error.contains("SYMFRITZ_PASSWORD"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mcp_connect_error_appends_handler_hint_for_other_failures() {
+        let message = super::mcp_connect_error(HandlerError::auth("no password configured"));
+        assert_eq!(message, "no password configured. Run: symfritz auth login");
+        let message = super::mcp_connect_error(HandlerError::config("bad host"));
+        assert_eq!(message, "bad host");
+    }
+
+    #[test]
     fn formatting_matches_go_boundaries() {
         assert_eq!(format_speed(0.0), "—");
         assert_eq!(format_speed(1_234.0), "1.23 kbit/s");
