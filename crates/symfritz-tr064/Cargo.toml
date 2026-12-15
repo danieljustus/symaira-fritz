@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 quick-xml.workspace = true
-reqwest.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true

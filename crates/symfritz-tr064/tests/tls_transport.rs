@@ -12,7 +12,7 @@ use std::{
 
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{
-    ServerConfig, ServerConnection, StreamOwned, crypto,
+    ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use symfritz_core::pins::PinStore;
@@ -49,7 +49,7 @@ fn spawn_tls_server_on(respond: bool, bind: &str) -> (Url, thread::JoinHandle<()
         generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let certificate = CertificateDer::from(cert.der().to_vec());
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-    let provider = Arc::new(crypto::ring::default_provider());
+    let provider = Arc::new(symfritz_tr064::crypto_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .unwrap()
@@ -81,7 +81,7 @@ fn spawn_tls_close_delimited_server() -> (Url, thread::JoinHandle<()>) {
         generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let certificate = CertificateDer::from(cert.der().to_vec());
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-    let provider = Arc::new(crypto::ring::default_provider());
+    let provider = Arc::new(symfritz_tr064::crypto_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .unwrap()

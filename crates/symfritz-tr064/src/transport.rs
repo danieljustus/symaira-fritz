@@ -139,6 +139,19 @@ impl fmt::Debug for BlockingHttpTransport {
     }
 }
 
+/// The rustls crypto provider used for every FRITZ!Box TLS connection.
+///
+/// ponytail: rustls 0.23.48 deprecates the *ring* provider because it lacks
+/// post-quantum key exchange. FRITZ!Box LAN TLS is pinned (TOFU) and offers no
+/// post-quantum groups, so *ring* stays to avoid the aws-lc-rs C build. Upgrade
+/// path: enable rustls' `aws_lc_rs` feature and return
+/// `crypto::aws_lc_rs::default_provider()` here; all callers use this function.
+#[must_use]
+#[allow(deprecated)]
+pub fn crypto_provider() -> crypto::CryptoProvider {
+    crypto::ring::default_provider()
+}
+
 impl BlockingHttpTransport {
     /// Builds a transport. HTTPS always uses either TOFU or explicit insecure mode.
     pub fn new(config: HttpTransportConfig) -> Result<Self, HttpTransportError> {
@@ -149,7 +162,7 @@ impl BlockingHttpTransport {
             .map(SocketAddr::ip)
             .collect::<Vec<_>>();
         let pin_key = pin_key(&config.origin);
-        let provider = Arc::new(crypto::ring::default_provider());
+        let provider = Arc::new(crypto_provider());
         let verifier: Arc<dyn ServerCertVerifier> = if config.insecure_tls {
             Arc::new(InsecureVerifier {
                 provider: provider.clone(),

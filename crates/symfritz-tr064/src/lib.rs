@@ -31,5 +31,5 @@ pub use safeurl::{
 pub use soap::{SoapParseError, build_request, parse_fault, parse_response};
 pub use transport::{
     BlockingHttpTransport, DEFAULT_RESPONSE_LIMIT, HttpTransportConfig, HttpTransportError,
-    endpoint_unreachable_message,
+    crypto_provider, endpoint_unreachable_message,
 };
