@@ -238,6 +238,11 @@ action the box advertises.
 to AI agents such as Hermes. Tool results are returned as compact JSON text to
 keep the token cost for the calling model low.
 
+The server starts without credentials and resolves the password on the first
+tool call. If that fails (for example while the SymVault session is locked),
+the call returns a tool error with the fix (`symvault unlock` or
+`SYMFRITZ_PASSWORD`), and the next call retries.
+
 ### Registering in Hermes
 
 Add a server block to your Hermes configuration. The example below assumes the

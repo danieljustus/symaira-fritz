@@ -1981,22 +1981,112 @@ impl McpCapabilities for FritzMcpCapabilities {
     }
 }
 
-fn execute_mcp() -> Result<(), HandlerError> {
+/// MCP capabilities that connect to the box on the first tool call.
+///
+/// The server must answer `initialize` and `tools/list` even when the password
+/// cannot be resolved (for example while the SymVault session is locked), so
+/// the connection is built lazily and a failure becomes a normal tool error.
+/// Failures are not cached: the next call retries after the store is unlocked.
+struct LazyFritzMcp {
+    connect: fn() -> Result<FritzMcpCapabilities, HandlerError>,
+    connected: Option<FritzMcpCapabilities>,
+}
+
+impl LazyFritzMcp {
+    fn new(connect: fn() -> Result<FritzMcpCapabilities, HandlerError>) -> Self {
+        Self {
+            connect,
+            connected: None,
+        }
+    }
+
+    fn connected(&mut self) -> Result<&mut FritzMcpCapabilities, String> {
+        if self.connected.is_none() {
+            self.connected = Some((self.connect)().map_err(mcp_connect_error)?);
+        }
+        self.connected
+            .as_mut()
+            .ok_or_else(|| "FRITZ!Box connection unavailable".to_owned())
+    }
+}
+
+fn mcp_connect_error(error: HandlerError) -> String {
+    let mut message = error.message;
+    if message.starts_with("could not resolve password") {
+        message.push_str(
+            ". Unlock the secret store (e.g. 'symvault unlock') or set SYMFRITZ_PASSWORD for the MCP server, then retry.",
+        );
+    } else if let Some(hint) = error.hint {
+        message.push_str(". ");
+        message.push_str(&hint);
+    }
+    message
+}
+
+impl McpCapabilities for LazyFritzMcp {
+    fn firmware_status(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.firmware_status()
+    }
+    fn firmware_check(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.firmware_check()
+    }
+    fn firmware_install(&mut self, verify: bool) -> Result<serde_json::Value, String> {
+        self.connected()?.firmware_install(verify)
+    }
+    fn status(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.status()
+    }
+    fn host_list(&mut self, active_only: bool) -> Result<serde_json::Value, String> {
+        self.connected()?.host_list(active_only)
+    }
+    fn host_get(
+        &mut self,
+        name: Option<&str>,
+        mac: Option<&str>,
+        ip: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.connected()?.host_get(name, mac, ip)
+    }
+    fn diagnose(&mut self, host: &str, ports: &[i64]) -> Result<serde_json::Value, String> {
+        self.connected()?.diagnose(host, ports)
+    }
+    fn mesh(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.mesh()
+    }
+    fn wlan_clients(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.wlan_clients()
+    }
+    fn wake_on_lan(
+        &mut self,
+        host: Option<&str>,
+        mac: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.connected()?.wake_on_lan(host, mac)
+    }
+    fn home_list(&mut self) -> Result<serde_json::Value, String> {
+        self.connected()?.home_list()
+    }
+    fn home_switch(&mut self, ain: &str, on: bool) -> Result<serde_json::Value, String> {
+        self.connected()?.home_switch(ain, on)
+    }
+}
+
+fn connect_mcp() -> Result<FritzMcpCapabilities, HandlerError> {
     let (config, password) = load_connection()?;
     let tr064 = make_tr064(&config.box_config, &password)?;
     let web = make_web(&config.box_config, &password)?;
+    Ok(FritzMcpCapabilities {
+        firmware: firmware_cli::client(&config.box_config, &password)?,
+        tr064,
+        web,
+    })
+}
+
+fn execute_mcp() -> Result<(), HandlerError> {
     let cancellation = MCP_CANCELLATION.get_or_init(CancellationToken::new).clone();
-    McpServer::new(
-        TOOL,
-        VERSION,
-        FritzMcpCapabilities {
-            firmware: firmware_cli::client(&config.box_config, &password)?,
-            tr064,
-            web,
-        },
-    )
-    .serve_stdio_with_context(&cancellation)
-    .map_err(|error| HandlerError::from_operation("mcp server failed", error))
+    McpServer::new(TOOL, VERSION, LazyFritzMcp::new(connect_mcp))
+        .serve_stdio_with_context(&cancellation)
+        .map_err(|error| HandlerError::from_operation("mcp server failed", error))
 }
 
 fn load_connection() -> Result<(Config, String), HandlerError> {
@@ -2234,6 +2324,52 @@ mod tests {
         ErrorDetails, ErrorOutput, HandlerError, duration_text, format_bit_rate, format_speed,
         service_by_shortcut, truncate,
     };
+
+    #[test]
+    fn mcp_server_starts_without_credentials_and_retries_connect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        fn locked_vault() -> Result<super::FritzMcpCapabilities, HandlerError> {
+            ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            Err(HandlerError::config(
+                "could not resolve password: helper session locked",
+            ))
+        }
+
+        let input = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh","arguments":{}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let mut output = Vec::new();
+        symfritz_mcp::Server::new("symfritz", "test", super::LazyFritzMcp::new(locked_vault))
+            .serve_io(std::io::Cursor::new(input), &mut output)
+            .unwrap();
+        let responses: Vec<serde_json::Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 4);
+        assert!(responses[0]["result"]["serverInfo"].is_object());
+        assert!(
+            !responses[1]["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        for response in &responses[2..] {
+            assert_eq!(response["result"]["isError"], true);
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("symvault unlock"), "{text}");
+            assert!(text.contains("SYMFRITZ_PASSWORD"), "{text}");
+        }
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn formatting_matches_go_boundaries() {
