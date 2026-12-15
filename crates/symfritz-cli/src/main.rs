@@ -2017,8 +2017,12 @@ fn mcp_connect_error(error: HandlerError) -> String {
             ". Unlock the secret store (e.g. 'symvault unlock') or set SYMFRITZ_PASSWORD for the MCP server, then retry.",
         );
     } else if let Some(hint) = error.hint {
-        message.push_str(". ");
-        message.push_str(&hint);
+        // Some messages already name the hinted command; avoid repeating it.
+        let command = hint.strip_prefix("Run: ").unwrap_or(&hint);
+        if !message.contains(command) {
+            message.push_str(". ");
+            message.push_str(&hint);
+        }
     }
     message
 }
@@ -2407,6 +2411,13 @@ mod tests {
     fn mcp_connect_error_appends_handler_hint_for_other_failures() {
         let message = super::mcp_connect_error(HandlerError::auth("no password configured"));
         assert_eq!(message, "no password configured. Run: symfritz auth login");
+        let message = super::mcp_connect_error(HandlerError::auth(
+            "no password configured (run 'symfritz auth login')",
+        ));
+        assert_eq!(
+            message,
+            "no password configured (run 'symfritz auth login')"
+        );
         let message = super::mcp_connect_error(HandlerError::config("bad host"));
         assert_eq!(message, "bad host");
     }
