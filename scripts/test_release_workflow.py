@@ -35,17 +35,19 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("x86_64-apple-darwin", WORKFLOW_TEXT)
         self.assertNotIn("darwin_amd64.tar.gz", WORKFLOW_TEXT)
 
-    def test_linux_arm64_uses_a_cross_compiler_and_ring_environment(self) -> None:
-        self.assertIn("gcc-aarch64-linux-gnu", WORKFLOW_TEXT)
-        self.assertIn("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc", WORKFLOW_TEXT)
-        self.assertIn("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc", WORKFLOW_TEXT)
-        self.assertIn("if: matrix.os == 'linux' && matrix.arch == 'arm64'", WORKFLOW_TEXT)
+    def test_linux_binaries_are_static_and_smoke_tested_on_an_old_glibc(self) -> None:
+        for arch in ("x86_64", "aarch64"):
+            self.assertIn(f"rust_target: {arch}-unknown-linux-musl", WORKFLOW_TEXT)
+        self.assertNotIn("linux-gnu", WORKFLOW_TEXT)
+        self.assertRegex(
+            WORKFLOW_TEXT,
+            r"debian:bookworm-slim@sha256:[0-9a-f]{64} \\\n\s+/smoke/symfritz --version",
+        )
 
-    def test_cross_targets_are_packaged_without_execution(self) -> None:
-        self.assertEqual(WORKFLOW_TEXT.count("runtime_validation: false"), 1)
-        self.assertEqual(WORKFLOW_TEXT.count("runtime_validation: true"), 2)
-        self.assertIn('--runtime-validation "$RUNTIME_VALIDATION"', WORKFLOW_TEXT)
-        self.assertNotIn("validation_args=()", WORKFLOW_TEXT)
+    def test_every_target_is_built_natively_and_executed(self) -> None:
+        self.assertIn("runner: ubuntu-24.04-arm", WORKFLOW_TEXT)
+        self.assertNotIn("runtime-validation", WORKFLOW_TEXT)
+        self.assertNotIn("runtime_validation", WORKFLOW_TEXT)
 
     def test_artifact_actions_are_immutable_and_never_empty(self) -> None:
         for action in ("upload-artifact", "download-artifact"):
