@@ -315,6 +315,11 @@ fn fill_defaults_creates_the_template_and_never_overwrites_edited_values() {
     assert_mode(&path, "0600", "fill-defaults");
 
     let other = ("user", "\"\"", "\"someone-else\"".to_owned());
-    assert!(!fill_defaults(&path, &[other, keychain]).unwrap());
+    assert!(!fill_defaults(&path, &[other, keychain.clone()]).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), written);
+
+    let foreign = "[other]\nkeychain = false\n[box]\nkeychain=false\n[more]\nkeychain = false\n";
+    fs::write(&path, foreign).unwrap();
+    assert!(!fill_defaults(&path, &[keychain]).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
 }

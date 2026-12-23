@@ -241,7 +241,7 @@ pub fn init_config(path: &Path, force: bool) -> Result<InitOutcome, ConfigError>
     })
 }
 
-/// Fill in settings that still have their `config init` default.
+/// Fill in `[box]` settings that still have their `config init` default.
 ///
 /// `updates` holds `(key, default, value)` as TOML literals. A missing file is
 /// created from the template first. Returns `false` without writing anything
@@ -255,9 +255,20 @@ pub fn fill_defaults(path: &Path, updates: &[(&str, &str, String)]) -> Result<bo
     };
     let content = fs::read_to_string(path).map_err(io_error)?;
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == "[box]")
+        .map_or(lines.len(), |header| header + 1);
+    let end = lines[start..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |length| start + length);
     for (key, default, value) in updates {
         let expected = format!("{key} = {default}");
-        let Some(line) = lines.iter_mut().find(|line| line.trim() == expected) else {
+        let Some(line) = lines[start..end]
+            .iter_mut()
+            .find(|line| line.trim() == expected)
+        else {
             return Ok(false);
         };
         *line = format!("{key} = {value}");

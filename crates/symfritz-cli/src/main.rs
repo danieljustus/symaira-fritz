@@ -1652,8 +1652,12 @@ fn save_login_settings(
     args: &AuthStoreArgs,
     hint: &str,
 ) -> Result<(), HandlerError> {
-    // A JSON string literal is also a valid TOML basic string.
-    let quoted = |value: &str| serde_json::Value::from(value).to_string();
+    // A JSON string literal is a valid TOML basic string once DEL is escaped.
+    let quoted = |value: &str| {
+        serde_json::Value::from(value)
+            .to_string()
+            .replace('\u{7f}', "\\u007f")
+    };
     let mut updates = Vec::new();
     if entered_user {
         updates.push(("user", "\"\"", quoted(&box_config.user)));
@@ -1665,9 +1669,14 @@ fn save_login_settings(
         None if !box_config.keychain => updates.push(("keychain", "false", "true".to_owned())),
         _ => {}
     }
-    if !updates.is_empty() {
+    // password_ref wins over the Keychain, so the stored password stays unused
+    // until the user drops that reference.
+    let shadowed = args.symvault.is_none() && !box_config.password_ref.is_empty();
+    if shadowed || !updates.is_empty() {
         let path = global_config_path()?;
-        if symfritz_core::config::fill_defaults(&path, &updates).map_err(config_error)? {
+        if !shadowed
+            && symfritz_core::config::fill_defaults(&path, &updates).map_err(config_error)?
+        {
             let keys: Vec<_> = updates.iter().map(|(key, ..)| *key).collect();
             println!("Saved {} in {}.", keys.join(" and "), path.display());
         } else {
@@ -1675,6 +1684,12 @@ fn save_login_settings(
                 println!(
                     "Set 'user = {}' in {} to use it.",
                     quoted(&box_config.user),
+                    path.display()
+                );
+            }
+            if shadowed {
+                println!(
+                    "Set 'password_ref = \"\"' in {}; it takes precedence over the Keychain.",
                     path.display()
                 );
             }

@@ -1383,13 +1383,13 @@ fn first_run_reaches_a_working_status_by_following_the_printed_steps() {
     let mock = MockBox::start();
     let bin = mock.home.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let vault = bin.join("symvault");
-    std::fs::write(
-        &vault,
-        "#!/bin/sh\nif [ \"$1\" = set ]; then cat > \"$HOME/vault\"; else cat \"$HOME/vault\"; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Stand-ins shadow the real SymVault and Keychain tools.
+    let vault = "if [ \"$1\" = set ]; then cat > \"$HOME/vault\"; else cat \"$HOME/vault\"; fi";
+    for (name, script) in [("symvault", vault), ("security", "cat > /dev/null")] {
+        let tool = bin.join(name);
+        std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let clean = |command: &mut Command| {
         command
@@ -1472,4 +1472,34 @@ fn first_run_reaches_a_working_status_by_following_the_printed_steps() {
         "{other}"
     );
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+
+    if cfg!(target_os = "macos") {
+        // A configured symvault reference would hide the new Keychain entry.
+        let login = ["auth", "login", "--keychain"];
+        let hidden = text(&terminal("first-run-secret", &login), "shadowed login");
+        assert!(
+            hidden.contains("takes precedence over the Keychain"),
+            "{hidden}"
+        );
+        assert!(!hidden.contains("Next:"), "{hidden}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+
+        text(
+            &plain(&["config", "init", "--force"]),
+            "config init --force",
+        );
+        let answers = "fritz\\\"ä\nfirst-run-secret";
+        let stored = text(&terminal(answers, &login), "keychain login");
+        assert!(stored.contains("Saved user and keychain in "), "{stored}");
+        let doctor = plain(&["doctor", "--json"]);
+        let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        assert!(
+            doctor["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| check["name"] == "config parse" && check["status"] == "ok"),
+            "{doctor}"
+        );
+    }
 }
