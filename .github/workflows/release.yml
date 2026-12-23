@@ -25,17 +25,14 @@ jobs:
             arch: arm64
             runner: macos-15
             rust_target: aarch64-apple-darwin
-            runtime_validation: true
           - os: linux
             arch: amd64
             runner: ubuntu-24.04
-            rust_target: x86_64-unknown-linux-gnu
-            runtime_validation: true
+            rust_target: x86_64-unknown-linux-musl
           - os: linux
             arch: arm64
-            runner: ubuntu-24.04
-            rust_target: aarch64-unknown-linux-gnu
-            runtime_validation: false
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     environment: release
     steps:
@@ -89,24 +86,15 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
           rustup target add --toolchain 1.100.1 "${{ matrix.rust_target }}"
 
-      - name: Install Linux arm64 cross compiler
-        if: matrix.os == 'linux' && matrix.arch == 'arm64'
+      # Static musl binaries start on every distribution; a glibc build would
+      # require at least the glibc of the runner image.
+      - name: Install musl C compiler
+        if: matrix.os == 'linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-
-      - name: Configure Linux arm64 Rust linker and C compiler
-        if: matrix.os == 'linux' && matrix.arch == 'arm64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          printf '%s\n' \
-            'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' \
-            'CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc' \
-            'CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++' \
-            'AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar' >> "$GITHUB_ENV"
+          sudo apt-get install --no-install-recommends -y musl-tools
 
       - name: Import macOS signing material
         if: matrix.os == 'darwin'
@@ -175,7 +163,6 @@ jobs:
         env:
           VERSION: ${{ steps.release.outputs.version }}
           TARGET: ${{ matrix.os }}/${{ matrix.arch }}
-          RUNTIME_VALIDATION: ${{ matrix.runtime_validation }}
         run: |
           set -euo pipefail
           python3 scripts/release_snapshot.py \
@@ -183,9 +170,22 @@ jobs:
             --out dist \
             --target "$TARGET" \
             --skip-build \
-            --runtime-validation "$RUNTIME_VALIDATION" \
             --binary "$(pwd)/dist/.build/symfritz"
           rm -rf dist/.build
+
+      - name: Smoke-test the Linux archive on Debian 12
+        if: matrix.os == 'linux'
+        shell: bash
+        env:
+          ARCHIVE: symaira-fritz_${{ steps.release.outputs.version }}_linux_${{ matrix.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/smoke"
+          mkdir -p "$smoke"
+          tar -xzf "dist/$ARCHIVE" -C "$smoke"
+          docker run --rm -v "$smoke:/smoke:ro" \
+            debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c \
+            /smoke/symfritz --version
 
       - name: Upload target tar archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
