@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Display,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     net::{IpAddr, ToSocketAddrs},
     process::{Command as ProcessCommand, ExitCode},
     sync::{
@@ -36,7 +36,7 @@ use symfritz_cli::{
 };
 use symfritz_core::{
     PinStore,
-    config::{BoxConfig, Config, ConfigError},
+    config::{BoxConfig, Config, ConfigError, InitOutcome},
     secret::{CredentialSource, SecretError, SecretOptions, resolve},
 };
 use symfritz_mcp::{CancellationToken, Capabilities as McpCapabilities, Server as McpServer};
@@ -141,6 +141,15 @@ impl HandlerError {
             action: String::new(),
             raw: String::new(),
         }
+    }
+
+    /// The hint, unless the message already names the hinted command.
+    fn extra_hint(&self) -> Option<&str> {
+        self.hint.as_deref().filter(|hint| {
+            !self
+                .message
+                .contains(hint.strip_prefix("Run: ").unwrap_or(hint))
+        })
     }
 
     fn from_aha(context: &str, error: &AhaClientError) -> Self {
@@ -391,7 +400,7 @@ fn main() -> ExitCode {
                 }
             } else {
                 eprintln!("Error: {}", error.message);
-                if let Some(hint) = &error.hint {
+                if let Some(hint) = error.extra_hint() {
                     eprintln!("Hint: {hint}");
                 }
             }
@@ -1426,12 +1435,15 @@ fn execute_wol(args: WolArgs, format: OutputFormat) -> Result<(), HandlerError> 
     Ok(())
 }
 
-fn execute_config_init(args: symfritz_cli::cli::InitArgs) -> Result<(), HandlerError> {
-    let home = std::env::var_os("HOME")
+fn global_config_path() -> Result<std::path::PathBuf, HandlerError> {
+    std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| HandlerError::config("cannot determine home directory"))?;
-    let path = symfritz_core::config::default_config_path(&home);
+        .map(|home| symfritz_core::config::default_config_path(std::path::Path::new(&home)))
+        .ok_or_else(|| HandlerError::config("cannot determine home directory"))
+}
+
+fn execute_config_init(args: symfritz_cli::cli::InitArgs) -> Result<(), HandlerError> {
+    let path = global_config_path()?;
     let outcome = symfritz_core::config::init_config(&path, args.force).map_err(config_error)?;
     let stdout = outcome.stdout();
     if !stdout.is_empty() {
@@ -1440,6 +1452,10 @@ fn execute_config_init(args: symfritz_cli::cli::InitArgs) -> Result<(), HandlerE
     let stderr = outcome.stderr();
     if !stderr.is_empty() {
         eprint!("{stderr}");
+    }
+    // Scripts keep the frozen output; only a person at a terminal needs this.
+    if matches!(outcome, InitOutcome::Written { .. }) && std::io::stdout().is_terminal() {
+        println!("Next: symfritz auth login (asks for your FRITZ!Box user name and password)");
     }
     Ok(())
 }
@@ -1557,14 +1573,38 @@ fn verify_credential(box_config: &BoxConfig, password: &str) -> (bool, bool) {
 }
 
 fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let config = symfritz_core::config::load_config().map_err(config_error)?;
-    let password = match std::env::var("SYMFRITZ_PASSWORD") {
-        Ok(password) if !password.is_empty() => password,
-        _ => prompt_hidden(&format!(
-            "FRITZ!Box password for {}@{}: ",
-            or_dash(&config.box_config.user),
-            config.box_config.host
-        ))?,
+    let mut config = symfritz_core::config::load_config().map_err(config_error)?;
+    let env_password = std::env::var("SYMFRITZ_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty());
+    // Only a person answering prompts gets the guided setup; scripted and
+    // structured use keeps its output and never touches the config file.
+    let guided =
+        env_password.is_none() && format == OutputFormat::Text && std::io::stdin().is_terminal();
+    let mut entered_user = false;
+    if guided && config.box_config.user.is_empty() {
+        config.box_config.user = prompt_line(
+            "FRITZ!Box user name (press Enter if your box only asks for a password): ",
+            false,
+        )?;
+        entered_user = !config.box_config.user.is_empty();
+    }
+    let password = match env_password {
+        Some(password) => password,
+        None if config.box_config.user.is_empty() => prompt_line(
+            &format!(
+                "FRITZ!Box password for {} (no user name configured): ",
+                config.box_config.host
+            ),
+            true,
+        )?,
+        None => prompt_line(
+            &format!(
+                "FRITZ!Box password for {}@{}: ",
+                config.box_config.user, config.box_config.host
+            ),
+            true,
+        )?,
     };
     if password.trim().is_empty() {
         return Err(HandlerError::config("empty password"));
@@ -1595,10 +1635,54 @@ fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), H
             }
         );
         println!("Stored in {backend}.");
-        if !hint.is_empty() {
+        if guided {
+            save_login_settings(&config.box_config, entered_user, &args, &hint)?;
+        } else if !hint.is_empty() {
             println!("{hint}");
         }
     }
+    Ok(())
+}
+
+/// Record what `auth login` learned, so the next command works without a
+/// manual edit. Values the user already changed are left alone and named.
+fn save_login_settings(
+    box_config: &BoxConfig,
+    entered_user: bool,
+    args: &AuthStoreArgs,
+    hint: &str,
+) -> Result<(), HandlerError> {
+    // A JSON string literal is also a valid TOML basic string.
+    let quoted = |value: &str| serde_json::Value::from(value).to_string();
+    let mut updates = Vec::new();
+    if entered_user {
+        updates.push(("user", "\"\"", quoted(&box_config.user)));
+    }
+    match args.symvault.as_deref() {
+        Some(reference) if box_config.password_ref != reference => {
+            updates.push(("password_ref", "\"\"", quoted(reference)));
+        }
+        None if !box_config.keychain => updates.push(("keychain", "false", "true".to_owned())),
+        _ => {}
+    }
+    if !updates.is_empty() {
+        let path = global_config_path()?;
+        if symfritz_core::config::fill_defaults(&path, &updates).map_err(config_error)? {
+            let keys: Vec<_> = updates.iter().map(|(key, ..)| *key).collect();
+            println!("Saved {} in {}.", keys.join(" and "), path.display());
+        } else {
+            if entered_user {
+                println!(
+                    "Set 'user = {}' in {} to use it.",
+                    quoted(&box_config.user),
+                    path.display()
+                );
+            }
+            println!("{hint}");
+            return Ok(());
+        }
+    }
+    println!("Next: symfritz status");
     Ok(())
 }
 
@@ -1606,10 +1690,10 @@ fn execute_auth_store(args: AuthStoreArgs, format: OutputFormat) -> Result<(), H
     let config = symfritz_core::config::load_config().map_err(config_error)?;
     let password = match std::env::var("SYMFRITZ_PASSWORD") {
         Ok(password) if !password.is_empty() => password,
-        _ => prompt_hidden(&format!(
-            "Password to store for {}: ",
-            config.box_config.host
-        ))?,
+        _ => prompt_line(
+            &format!("Password to store for {}: ", config.box_config.host),
+            true,
+        )?,
     };
     if password.trim().is_empty() {
         return Err(HandlerError::config("empty password"));
@@ -1724,8 +1808,8 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
-fn prompt_hidden(prompt: &str) -> Result<String, HandlerError> {
-    use std::io::IsTerminal;
+/// Read one line from the terminal; `hidden` turns the echo off.
+fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
     eprint!("{prompt}");
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -1735,7 +1819,7 @@ fn prompt_hidden(prompt: &str) -> Result<String, HandlerError> {
     }
     #[cfg(unix)]
     {
-        let _echo_guard = TerminalEchoGuard::new()?;
+        let _echo_guard = hidden.then(TerminalEchoGuard::new).transpose()?;
         // Blocking stdin does not wake for the ctrlc handler on every Unix
         // platform. Keep the echo guard on this thread so cancellation can
         // restore the terminal before the process exits.
@@ -1756,18 +1840,19 @@ fn prompt_hidden(prompt: &str) -> Result<String, HandlerError> {
                 Ok(result) => break result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(HandlerError::operation("password input stopped"));
+                    return Err(HandlerError::operation("terminal input stopped"));
                 }
             }
         };
-        eprintln!();
-        read_result
-            .map_err(|error| HandlerError::operation(format!("reading password: {error}")))?;
+        if hidden {
+            eprintln!();
+        }
+        read_result.map_err(|error| HandlerError::operation(format!("reading input: {error}")))?;
         Ok(value.trim().to_owned())
     }
     #[cfg(not(unix))]
     {
-        let _ = stdin;
+        let _ = (stdin, hidden);
         let _ = std::io::stdout().flush();
         Err(HandlerError::operation(
             "cannot prompt for password: hidden terminal input is unsupported on this platform",
@@ -2011,20 +2096,16 @@ impl LazyFritzMcp {
 }
 
 fn mcp_connect_error(error: HandlerError) -> String {
-    let mut message = error.message;
+    let message = &error.message;
     if message.starts_with("could not resolve password") {
-        message.push_str(
-            ". Unlock the secret store (e.g. 'symvault unlock') or set SYMFRITZ_PASSWORD for the MCP server, then retry.",
-        );
-    } else if let Some(hint) = error.hint {
-        // Some messages already name the hinted command; avoid repeating it.
-        let command = hint.strip_prefix("Run: ").unwrap_or(&hint);
-        if !message.contains(command) {
-            message.push_str(". ");
-            message.push_str(&hint);
-        }
+        format!(
+            "{message}. Unlock the secret store (e.g. 'symvault unlock') or set SYMFRITZ_PASSWORD for the MCP server, then retry."
+        )
+    } else if let Some(hint) = error.extra_hint() {
+        format!("{message}. {hint}")
+    } else {
+        error.message
     }
-    message
 }
 
 impl McpCapabilities for LazyFritzMcp {

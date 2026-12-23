@@ -72,8 +72,9 @@ symfritz talks to a FRITZ!Box over its documented interfaces:
   AHA-HTTP        DECT smart-home actors (switches, thermostats)
   Session login   for AHA and (later) web-UI data scraping
 
-Configure the box once with 'symfritz config init', then set the password via
-the SYMFRITZ_PASSWORD environment variable.
+Set up once with 'symfritz config init', then run 'symfritz auth login', which
+verifies the password and stores it securely. For CI or one-off use, set the
+SYMFRITZ_PASSWORD environment variable instead.
 
 ### Options
 

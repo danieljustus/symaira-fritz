@@ -241,6 +241,31 @@ pub fn init_config(path: &Path, force: bool) -> Result<InitOutcome, ConfigError>
     })
 }
 
+/// Fill in settings that still have their `config init` default.
+///
+/// `updates` holds `(key, default, value)` as TOML literals. A missing file is
+/// created from the template first. Returns `false` without writing anything
+/// when one of the default lines is absent, so a hand-edited value or layout
+/// is never overwritten.
+pub fn fill_defaults(path: &Path, updates: &[(&str, &str, String)]) -> Result<bool, ConfigError> {
+    init_config(path, false)?;
+    let io_error = |source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let content = fs::read_to_string(path).map_err(io_error)?;
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    for (key, default, value) in updates {
+        let expected = format!("{key} = {default}");
+        let Some(line) = lines.iter_mut().find(|line| line.trim() == expected) else {
+            return Ok(false);
+        };
+        *line = format!("{key} = {value}");
+    }
+    fs::write(path, lines.join("\n") + "\n").map_err(io_error)?;
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn write_config(path: &Path) -> Result<(), ConfigError> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};

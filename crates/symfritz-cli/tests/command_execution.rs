@@ -1344,3 +1344,132 @@ fn pin_output(output: &Output) -> String {
 fn pin_json(output: &Output) -> Value {
     serde_json::from_str(&pin_output(output)).expect("hosts pin JSON")
 }
+
+/// Runs a command on a pseudo-terminal and answers each prompt in turn. The
+/// password answer waits until the echo is off, as a person typing would.
+#[cfg(unix)]
+const PTY_DRIVER: &str = r#"
+import os, pty, sys, termios, time
+answers = sys.argv[1].split("\n") if sys.argv[1] else []
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[2], sys.argv[2:])
+output = b""
+answered = 0
+while True:
+    try:
+        chunk = os.read(terminal, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    output += chunk
+    if answers and output[answered:].endswith(b": "):
+        if b"password for" in output[answered:]:
+            deadline = time.monotonic() + 10
+            while termios.tcgetattr(terminal)[3] & termios.ECHO and time.monotonic() < deadline:
+                time.sleep(0.01)
+        answered = len(output)
+        os.write(terminal, answers.pop(0).encode() + b"\n")
+sys.stdout.buffer.write(output.replace(b"\r\n", b"\n"))
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"#;
+
+#[cfg(unix)]
+#[test]
+fn first_run_reaches_a_working_status_by_following_the_printed_steps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = MockBox::start();
+    let bin = mock.home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let vault = bin.join("symvault");
+    std::fs::write(
+        &vault,
+        "#!/bin/sh\nif [ \"$1\" = set ]; then cat > \"$HOME/vault\"; else cat \"$HOME/vault\"; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let clean = |command: &mut Command| {
+        command
+            .env("PATH", &path)
+            .env_remove("SYMFRITZ_PASSWORD")
+            .env_remove("SYMFRITZ_BOX_USER");
+    };
+    let plain = |args: &[&str]| {
+        let mut command = mock.command();
+        clean(command.args(args));
+        mock.output(&mut command)
+    };
+    let terminal = |answers: &str, args: &[&str]| {
+        let mut command = Command::new("python3");
+        command
+            .args(["-c", PTY_DRIVER, answers, env!("CARGO_BIN_EXE_symfritz")])
+            .args(args)
+            .current_dir(&mock.home)
+            .envs(
+                mock.command()
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned()))),
+            );
+        clean(&mut command);
+        mock.output(&mut command)
+    };
+
+    let status = plain(&["status"]);
+    assert_eq!(status.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&status.stderr),
+        "Error: no password configured (run 'symfritz auth login')\n"
+    );
+
+    let piped = plain(&["auth", "login"]);
+    assert_eq!(piped.status.code(), Some(1));
+    let piped = String::from_utf8_lossy(&piped.stderr).into_owned();
+    assert!(piped.contains("(no user name configured)"), "{piped}");
+    assert!(piped.contains("stdin is not a terminal"), "{piped}");
+    assert!(!piped.contains('—'), "{piped}");
+
+    let config_path = mock.home.join(".config/symfritz/config.toml");
+    let init = text(&terminal("", &["config", "init"]), "config init");
+    assert_eq!(
+        init,
+        format!(
+            "Config written to {}\nNext: symfritz auth login (asks for your FRITZ!Box user name and password)\n",
+            config_path.display()
+        )
+    );
+
+    let login = ["auth", "login", "--symvault", "fritz.password"];
+    let login = text(&terminal("fritz1234\nfirst-run-secret", &login), "login");
+    assert!(login.contains("FRITZ!Box user name"), "{login}");
+    assert!(
+        login.contains("FRITZ!Box password for fritz1234@"),
+        "{login}"
+    );
+    assert!(login.contains("Saved user and password_ref in "), "{login}");
+    assert!(login.ends_with("Next: symfritz status\n"), "{login}");
+    assert!(!login.contains("first-run-secret"), "{login}");
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|request| request.path.contains("username=fritz1234"))
+    );
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    assert!(config.contains("\nuser = \"fritz1234\"\n"), "{config}");
+    assert!(config.contains("\npassword_ref = \"fritz.password\"\n"));
+    assert!(!config.contains("first-run-secret"));
+
+    assert!(text(&plain(&["status"]), "status").contains("Model:"));
+
+    // A value the user already changed is named instead of overwritten.
+    let other = ["auth", "login", "--symvault", "other.path"];
+    let other = text(&terminal("first-run-secret", &other), "second login");
+    assert!(!other.contains("FRITZ!Box user name"), "{other}");
+    assert!(
+        other.contains("Set 'password_ref = \"other.path\"'"),
+        "{other}"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+}

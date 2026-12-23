@@ -720,6 +720,11 @@ HOSTS_PIN_HELP_ADDITIONS = {
     "unpin": "Stop always assigning the same IPv4 address to a host (best-effort, fragile)",
 }
 
+FIRST_RUN_HELP_REPLACEMENT = {
+    "oracle": "Configure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
+    "candidate": "Set up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
+}
+
 _POLICY_ID = re.compile(r"^[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+$")
 _PACKAGE_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
 _CARGO_TARGET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
@@ -736,6 +741,7 @@ _DIRECT_CASE_BINDINGS: dict[str, frozenset[str]] = {
     "MCP-FIRMWARE-EXTENSION": frozenset({"firmware-tools-extension"}),
     "CLI-DNS-EXTENSION": frozenset({"dns-help-extension"}),
     "CLI-HOSTS-PIN-EXTENSION": frozenset({"hosts-pin-help-extension"}),
+    "CLI-FIRST-RUN-LOGIN": frozenset({"first-run-root-help"}),
 }
 
 
@@ -1195,7 +1201,7 @@ def run_rust_assertions(root: Path, policy: dict[str, Any]) -> None:
                 f"{label}: Rust assertion failed with exit code {completed.returncode}"
             )
         _assertion_ran_one_test(completed.stdout + completed.stderr, assertion["test"], label)
-        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION"}:
+        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION", "CLI-FIRST-RUN-LOGIN"}:
             for case in _DIRECT_CASE_BINDINGS[target["id"]]:
                 _mark_policy_case(policy, target["id"], case, label)
 
@@ -1224,8 +1230,14 @@ def _apply_help_overrides(path: str, flags: dict[str, FlagContract], policy: dic
 
 
 def compare_help_contract(label: str, expected: HelpContract, actual: HelpContract, root_expected: HelpContract, root_actual: HelpContract, path: str, expected_aliases: tuple[str, ...], actual_aliases: tuple[str, ...], expected_contracts: dict[str, HelpContract], actual_contracts: dict[str, HelpContract], policy: dict[str, Any]) -> None:
-    if expected.description != actual.description:
-        raise AssertionError(f"{label}: long description mismatch Go={expected.description!r} Rust={actual.description!r}")
+    expected_description = expected.description
+    if path == "symfritz":
+        replacement = _policy_target(policy, "CLI-FIRST-RUN-LOGIN", label).get("root_description_replacement")
+        if replacement != FIRST_RUN_HELP_REPLACEMENT:
+            raise AssertionError(f"{label}: invalid first-run help replacement registration")
+        expected_description = expected_description.replace(replacement["oracle"], replacement["candidate"])
+    if expected_description != actual.description:
+        raise AssertionError(f"{label}: long description mismatch Go={expected_description!r} Rust={actual.description!r}")
     if expected.usage != actual.usage:
         raise AssertionError(f"{label}: positional usage mismatch Go={expected.usage!r} Rust={actual.usage!r}")
     expected_commands = {name: description for name, (description, _aliases) in expected.subcommands.items()}

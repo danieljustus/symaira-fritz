@@ -92,10 +92,11 @@ brew install danieljustus/tap/symfritz
 
 ```bash
 symfritz config init                       # writes ~/.config/symfritz/config.toml
-# edit host/user in the file, then store the password securely:
-symfritz auth login                        # reads SYMFRITZ_PASSWORD or prompts, verifies, stores it
-symfritz auth test                         # confirm it resolves and works
+symfritz auth login                        # asks for user name and password, verifies and stores them
+symfritz status                            # first real command
 ```
+
+Edit `host` in the file first if your box is not reachable as `fritz.box`.
 
 `config init` is intentionally a subcommand rather than a top-level `init`: symfritz
 has one local configuration file and no other initialization state.
@@ -109,6 +110,12 @@ symfritz resolves the password at runtime, in this order (first hit wins):
    shells out to `symvault get` so nothing is stored on disk.
 3. **macOS Keychain** — set `keychain = true`; service `symfritz`, account = host.
 4. **`password`** plaintext in the config — least secure, convenience only.
+
+In a terminal, `auth login` asks for the user name when none is configured and
+saves it together with the storage choice (`keychain` or `password_ref`) in the
+config file; values you already changed there are never overwritten. With
+`SYMFRITZ_PASSWORD` set, without a terminal, or with `--output json`, it never
+asks for the name and leaves the config file alone.
 
 `auth login` reads `SYMFRITZ_PASSWORD` when set (otherwise prompts), verifies
 the password, and stores it in the Keychain (default on macOS) or symvault

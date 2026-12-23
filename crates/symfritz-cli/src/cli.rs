@@ -12,7 +12,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
     name = "symfritz",
     bin_name = "symfritz",
     about = "Administer, analyse, and control an AVM FRITZ!Box",
-    long_about = "symfritz talks to a FRITZ!Box over its documented interfaces:\n\n  TR-064  (SOAP)  administration: status, WAN/IP, WLAN, hosts, mesh, reboot\n  AHA-HTTP        DECT smart-home actors (switches, thermostats)\n  Session login   for AHA and (later) web-UI data scraping\n\nConfigure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
+    long_about = "symfritz talks to a FRITZ!Box over its documented interfaces:\n\n  TR-064  (SOAP)  administration: status, WAN/IP, WLAN, hosts, mesh, reboot\n  AHA-HTTP        DECT smart-home actors (switches, thermostats)\n  Session login   for AHA and (later) web-UI data scraping\n\nSet up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
     disable_version_flag = true,
     disable_help_subcommand = true,
     propagate_version = false

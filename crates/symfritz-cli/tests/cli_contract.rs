@@ -630,3 +630,17 @@ fn selector_validation_counts_parsed_groups_not_flag_positions() {
         other => panic!("expected parsed 'hosts get', got {other:?}"),
     }
 }
+
+#[test]
+fn root_help_and_reference_recommend_auth_login() {
+    let help = cli::command()
+        .get_long_about()
+        .expect("root long help")
+        .to_string();
+    assert!(help.contains("'symfritz config init', then run 'symfritz auth login'"));
+    assert!(help.contains("For CI or one-off use, set the\nSYMFRITZ_PASSWORD"));
+    assert!(
+        include_str!("../../../docs/cli.md").contains(&help),
+        "docs/cli.md drifted from the root help"
+    );
+}

@@ -104,6 +104,18 @@ class CliDifferentialTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "subcommands mismatch"):
             compare(MODULE.HelpContract("description", (), {**actual.subcommands, "rogue": ("extra", ())}, (), {}, {}))
 
+    def test_first_run_help_replacement_accepts_only_the_approved_text(self) -> None:
+        replacement = MODULE.FIRST_RUN_HELP_REPLACEMENT
+        commands = {"firmware": ("Check and install box-selected official firmware", ()), "dns": ("Compare router, DHCP and client DNS paths for one selected name", ())}
+        base = MODULE.HelpContract("Intro\n\n" + replacement["oracle"], (), {}, (), {}, {})
+        def compare(description):
+            candidate = MODULE.HelpContract(description, (), commands, (), {}, {})
+            MODULE.compare_help_contract("first-run", base, candidate, base, candidate, "symfritz", (), (), {"symfritz": base}, {"symfritz": candidate}, self.policy)
+        compare("Intro\n\n" + replacement["candidate"])
+        for description in (base.description, "Other\n\n" + replacement["candidate"]):
+            with self.assertRaisesRegex(AssertionError, "long description mismatch"):
+                compare(description)
+
     def test_uncovered_difference_fails_without_a_policy_transform(self) -> None:
         left = MODULE.Result(0, b'{"unexpected":null}\n', b"")
         right = MODULE.Result(0, b'{"unexpected":[]}\n', b"")

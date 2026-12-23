@@ -18,9 +18,9 @@
 <text x="20" y="200" fill="#EEEDEA">  AHA-HTTP        DECT smart-home actors (switches, thermostats)</text>
 <text x="20" y="219" fill="#EEEDEA">  Session login   for AHA and (later) web-UI data scraping</text>
 <text x="20" y="238" fill="#EEEDEA"></text>
-<text x="20" y="257" fill="#EEEDEA">Configure the box once with &#x27;symfritz config init&#x27;, then set the password via</text>
-<text x="20" y="276" fill="#EEEDEA">the SYMFRITZ_PASSWORD environment variable.</text>
-<text x="20" y="295" fill="#EEEDEA"></text>
+<text x="20" y="257" fill="#EEEDEA">Set up once with &#x27;symfritz config init&#x27;, then run &#x27;symfritz auth login&#x27;, which</text>
+<text x="20" y="276" fill="#EEEDEA">verifies the password and stores it securely. For CI or one-off use, set the</text>
+<text x="20" y="295" fill="#EEEDEA">SYMFRITZ_PASSWORD environment variable instead.</text>
 <text x="20" y="314" fill="#EEEDEA">Usage:</text>
 <text x="20" y="333" fill="#EEEDEA">  symfritz [command]</text>
 <text x="20" y="352" fill="#EEEDEA"></text>

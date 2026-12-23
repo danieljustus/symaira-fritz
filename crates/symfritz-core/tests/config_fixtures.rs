@@ -8,8 +8,8 @@ use std::{
 
 use serde::Deserialize;
 use symfritz_core::config::{
-    BoxConfig, Config, DEFAULT_CONFIG_TOML, default_config_path, init_config, load_config_with,
-    map_env, project_config_path,
+    BoxConfig, Config, DEFAULT_CONFIG_TOML, default_config_path, fill_defaults, init_config,
+    load_config_with, map_env, project_config_path,
 };
 
 #[derive(Deserialize)]
@@ -295,4 +295,26 @@ fn debug_output_redacts_plaintext_password() {
     let debug = format!("{config:?}");
     assert!(!debug.contains("sensitive-test-value"));
     assert!(debug.contains("REDACTED"));
+}
+
+#[test]
+fn fill_defaults_creates_the_template_and_never_overwrites_edited_values() {
+    let root = TestDir::new("fill-defaults");
+    let path = default_config_path(&root.0);
+    let user = ("user", "\"\"", "\"fritz1234\"".to_owned());
+    let keychain = ("keychain", "false", "true".to_owned());
+
+    assert!(fill_defaults(&path, &[user, keychain.clone()]).unwrap());
+    let written = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        written,
+        DEFAULT_CONFIG_TOML
+            .replace("\nuser = \"\"\n", "\nuser = \"fritz1234\"\n")
+            .replace("\nkeychain = false\n", "\nkeychain = true\n")
+    );
+    assert_mode(&path, "0600", "fill-defaults");
+
+    let other = ("user", "\"\"", "\"someone-else\"".to_owned());
+    assert!(!fill_defaults(&path, &[other, keychain]).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), written);
 }
