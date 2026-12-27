@@ -3010,15 +3010,22 @@ fn execute_home_temp(args: HomeTempArgs, format: OutputFormat) -> Result<(), Han
     let value = match args.temperature.to_ascii_lowercase().as_str() {
         "on" => 254.0,
         "off" => 253.0,
-        _ => args.temperature.parse::<f64>().map_err(|_| {
-            HandlerError::config("temperature must be 'on', 'off', or a number (e.g. 20.5)")
-        })?,
+        // The box takes half degrees, and its codes for on and off lie above
+        // this range, so a typo such as 127 would heat without end.
+        _ => match args.temperature.parse::<f64>() {
+            Ok(value) if (8.0..=28.0).contains(&value) => value,
+            Ok(value) if value.is_finite() => {
+                return Err(HandlerError::config(
+                    "temperature must be between 8 and 28 °C",
+                ));
+            }
+            _ => {
+                return Err(HandlerError::config(
+                    "temperature must be 'on', 'off', or a number (e.g. 20.5)",
+                ));
+            }
+        },
     };
-    if !value.is_finite() {
-        return Err(HandlerError::config(
-            "temperature must be 'on', 'off', or a number (e.g. 20.5)",
-        ));
-    }
     let (config, password) = load_connection()?;
     let mut client = make_web(&config.box_config, &password)?;
     client

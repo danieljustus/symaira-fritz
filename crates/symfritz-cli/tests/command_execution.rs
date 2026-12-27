@@ -1188,6 +1188,15 @@ fn local_config_auth_and_doctor_paths_never_contact_the_fixture_router() {
             &["home", "temp", "ain-thermostat", "nope"][..],
             "Error: temperature must be 'on', 'off', or a number (e.g. 20.5)\n",
         ),
+        // 126.5 and 127 would reach the box as its codes for off and always on.
+        (
+            &["home", "temp", "ain-thermostat", "126.5"][..],
+            "Error: temperature must be between 8 and 28 °C\n",
+        ),
+        (
+            &["home", "temp", "ain-thermostat", "7.5"][..],
+            "Error: temperature must be between 8 and 28 °C\n",
+        ),
     ] {
         let output = mock.run(args);
         assert_eq!(output.status.code(), Some(9), "{args:?}");
