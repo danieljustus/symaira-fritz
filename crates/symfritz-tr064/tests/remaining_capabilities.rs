@@ -96,7 +96,7 @@ fn go_fixture_freezes_remaining_models_requests_fallbacks_and_negatives() {
     assert_eq!(fixture["schema_version"], 1);
     assert!(fixture["models"]["dsl"]["upstream_noise_margin"].is_number());
     assert_eq!(fixture["models"]["calls"][0]["type"], 1);
-    assert_eq!(fixture["models"]["traffic"]["downstream_internet"][0], 1000);
+    assert_eq!(fixture["models"]["traffic"]["downstream_internet"][0], 8000);
     assert_eq!(fixture["models"]["log"][0]["group"], "sys");
     assert_eq!(fixture["requests"].as_array().unwrap().len(), 11);
     assert_eq!(
@@ -163,7 +163,9 @@ fn dsl_and_traffic_match_authenticated_models_and_arguments() {
         ],
     )]);
     let stats = traffic.online_monitor().unwrap();
-    assert_eq!(stats.downstream_internet, [1000.0, 2000.0]);
+    // AVM documents every online-monitor rate in bytes per second.
+    assert_eq!(stats.downstream_internet, [8000.0, 16000.0]);
+    assert_eq!(stats.upstream_realtime, [40.0, 40.0]);
     assert_eq!(stats.upstream_guest, [0.0, 0.0]);
     let request = &traffic.into_transport().requests[0];
     assert!(

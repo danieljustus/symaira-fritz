@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "oracle": "Go internal/fritz/{status,dsl,phone,traffic,log} production models and request seams; reboot uses cmd/symfritz/reboot.go raw Call",
-  "divergence": "call/log timestamps intentionally drop the Go oracle's trailing Z: the box reports its own local time and carries no zone information, so the suffix asserted a UTC instant that was never true",
+  "divergence": "call/log timestamps intentionally drop the Go oracle's trailing Z: the box reports its own local time and carries no zone information, so the suffix asserted a UTC instant that was never true; traffic rates are bits per second, because AVM documents the online-monitor values in bytes per second and the Go oracle labelled them as bits",
   "models": {
     "dsl": {
       "upstream_noise_margin": 60,
@@ -33,28 +33,28 @@
     ],
     "traffic": {
       "downstream_internet": [
-        1000,
-        2000
+        8000,
+        16000
       ],
       "downstream_media": [
-        100,
-        200
+        800,
+        1600
       ],
       "downstream_guest": [
-        10,
-        20
+        80,
+        160
       ],
       "upstream_realtime": [
-        5,
-        5
+        40,
+        40
       ],
       "upstream_high_priority": [
-        2,
-        2
+        16,
+        16
       ],
       "upstream_default_priority": [
-        1,
-        1
+        8,
+        8
       ],
       "upstream_low_priority": [
         0,

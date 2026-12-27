@@ -1004,16 +1004,19 @@ fn execute_dsl(format: OutputFormat) -> Result<(), HandlerError> {
         output::write(&mut std::io::stdout(), &stats, format)
             .map_err(|error| HandlerError::operation(error.to_string()))?;
     } else {
-        println!("DSL Line Statistics:");
         println!(
-            "Noise Margin:   {} dB (Up) / {} dB (Down)",
-            stats.upstream_noise_margin / 10,
-            stats.downstream_noise_margin / 10
+            "DSL Line Statistics{}:",
+            reduced_dataset_note(stats.is_reduced_dataset)
         );
         println!(
-            "Attenuation:    {} dB (Up) / {} dB (Down)",
-            stats.upstream_attenuation / 10,
-            stats.downstream_attenuation / 10
+            "Noise Margin:   {} (Up) / {} (Down)",
+            format_tenths_db(stats.upstream_noise_margin),
+            format_tenths_db(stats.downstream_noise_margin)
+        );
+        println!(
+            "Attenuation:    {} (Up) / {} (Down)",
+            format_tenths_db(stats.upstream_attenuation),
+            format_tenths_db(stats.downstream_attenuation)
         );
         println!(
             "Max Bit Rate:   {} (Up) / {} (Down)",
@@ -1133,16 +1136,13 @@ fn execute_calls(args: CallsArgs, format: OutputFormat) -> Result<(), HandlerErr
             "DATE", "TYPE", "NAME", "NUMBER"
         );
         for call in &calls {
+            let (name, number) = call.other_party();
             println!(
                 "{:<18}  {:<8}  {:<24}  {:<16}  {}",
                 call.date_text(),
                 call_type_text(call.call_type),
-                truncate(call.caller, 24),
-                if call.caller_number.is_empty() {
-                    call.called_number
-                } else {
-                    call.caller_number
-                },
+                truncate(name, 24),
+                number,
                 duration_text(call.duration)
             );
         }
@@ -1182,6 +1182,24 @@ impl<'a> From<&'a TrCall> for CallOutput<'a> {
     }
 }
 impl CallOutput<'_> {
+    /// Name and number of the other end. The box lists the line of this
+    /// household too: as the caller of outgoing and the callee of other calls.
+    fn other_party(&self) -> (&str, &str) {
+        let number = match self.call_type {
+            symfritz_tr064::CALL_OUTGOING | symfritz_tr064::CALL_ACTIVE_OUTGOING => {
+                self.called_number
+            }
+            _ => self.caller_number,
+        };
+        let number = if number.is_empty() { "—" } else { number };
+        let name = if self.name.is_empty() {
+            number
+        } else {
+            self.name
+        };
+        (name, number)
+    }
+
     fn date_text(&self) -> String {
         let parts: Vec<_> = self.date.split(['T', '-', ':', 'Z']).collect();
         if parts.len() >= 6 {
@@ -2336,6 +2354,25 @@ fn truncate(value: &str, max: usize) -> String {
         format!("{prefix}…")
     }
 }
+/// The box answers a few line values without a login. Say so, or a rejected
+/// password looks like a line without data.
+fn reduced_dataset_note(reduced: bool) -> &'static str {
+    if reduced {
+        " (login rejected, public values only; run: symfritz auth login)"
+    } else {
+        ""
+    }
+}
+
+/// Formats the tenths of a decibel that the box reports.
+fn format_tenths_db(value: i64) -> String {
+    if value == 0 {
+        "—".to_owned()
+    } else {
+        format!("{} dB", value as f64 / 10.0)
+    }
+}
+
 fn format_bit_rate(value: i64) -> String {
     if value == 0 {
         "—".to_owned()
@@ -2371,9 +2408,9 @@ fn duration_text(value: i64) -> String {
 }
 fn call_type_text(value: i32) -> &'static str {
     match value {
-        symfritz_tr064::CALL_INCOMING => "incoming",
+        symfritz_tr064::CALL_INCOMING | symfritz_tr064::CALL_ACTIVE_INCOMING => "incoming",
         symfritz_tr064::CALL_MISSED => "missed",
-        symfritz_tr064::CALL_OUTGOING => "outgoing",
+        symfritz_tr064::CALL_OUTGOING | symfritz_tr064::CALL_ACTIVE_OUTGOING => "outgoing",
         symfritz_tr064::CALL_REJECTED => "rejected",
         _ => "unknown",
     }
@@ -2396,7 +2433,10 @@ fn log_time_text(value: &str) -> String {
 }
 
 fn print_traffic(stats: &TrafficData) {
-    println!("WAN Traffic Statistics:");
+    println!(
+        "WAN Traffic Statistics{}:",
+        reduced_dataset_note(stats.is_reduced_dataset)
+    );
     println!("┌─ Downstream ────────────────────────────────────────┐");
     print_traffic_category("Internet", &stats.downstream_internet);
     print_traffic_category("Media", &stats.downstream_media);
@@ -2424,6 +2464,30 @@ mod tests {
         ErrorDetails, ErrorOutput, HandlerError, duration_text, format_bit_rate, format_speed,
         service_by_shortcut, truncate,
     };
+
+    #[test]
+    fn calls_show_the_other_end_and_never_the_own_line() {
+        let own = "SIP: 98765";
+        for (call_type, caller, called, name, expected) in [
+            (3, own, "0221999888", "", ("0221999888", "0221999888")),
+            (11, own, "0221999888", "Max", ("Max", "0221999888")),
+            (1, "0301234567", own, "Eva", ("Eva", "0301234567")),
+            (9, "0301234567", own, "", ("0301234567", "0301234567")),
+            // The caller withheld the number.
+            (2, "", own, "", ("—", "—")),
+        ] {
+            let call = symfritz_tr064::Call {
+                call_type,
+                caller_number: caller.to_owned(),
+                called_number: called.to_owned(),
+                name: name.to_owned(),
+                ..Default::default()
+            };
+            let call = super::CallOutput::from(&call);
+            assert_eq!(call.other_party(), expected, "type {call_type}");
+            assert_ne!(super::call_type_text(call_type), "unknown");
+        }
+    }
 
     #[test]
     fn mcp_server_starts_without_credentials_and_retries_connect() {

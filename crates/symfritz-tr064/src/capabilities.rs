@@ -614,11 +614,15 @@ pub const CALL_INCOMING: i32 = 1;
 pub const CALL_MISSED: i32 = 2;
 #[allow(dead_code)]
 pub const CALL_OUTGOING: i32 = 3;
+/// An incoming call that is still active.
+pub const CALL_ACTIVE_INCOMING: i32 = 9;
 #[allow(dead_code)]
 pub const CALL_REJECTED: i32 = 10;
+/// An outgoing call that is still active.
+pub const CALL_ACTIVE_OUTGOING: i32 = 11;
 
-/// WAN online-monitor data. Legacy IGD responses intentionally populate only
-/// the receive and default-priority transmit series.
+/// WAN online-monitor data in bits per second. Legacy IGD responses
+/// intentionally populate only the receive and default-priority transmit series.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TrafficData {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -720,14 +724,14 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         );
         match result {
             Ok(values) => Ok(TrafficData {
-                downstream_internet: parse_comma_floats(values.get("Newds_current_bps")),
-                downstream_media: parse_comma_floats(values.get("Newmc_current_bps")),
-                downstream_guest: parse_comma_floats(values.get("Newds_guest_bps")),
-                upstream_realtime: parse_comma_floats(values.get("Newprio_realtime_bps")),
-                upstream_high_priority: parse_comma_floats(values.get("Newprio_high_bps")),
-                upstream_default_priority: parse_comma_floats(values.get("Newprio_default_bps")),
-                upstream_low_priority: parse_comma_floats(values.get("Newprio_low_bps")),
-                upstream_guest: parse_comma_floats(values.get("Newus_guest_bps")),
+                downstream_internet: parse_bit_rates(values.get("Newds_current_bps")),
+                downstream_media: parse_bit_rates(values.get("Newmc_current_bps")),
+                downstream_guest: parse_bit_rates(values.get("Newds_guest_bps")),
+                upstream_realtime: parse_bit_rates(values.get("Newprio_realtime_bps")),
+                upstream_high_priority: parse_bit_rates(values.get("Newprio_high_bps")),
+                upstream_default_priority: parse_bit_rates(values.get("Newprio_default_bps")),
+                upstream_low_priority: parse_bit_rates(values.get("Newprio_low_bps")),
+                upstream_guest: parse_bit_rates(values.get("Newus_guest_bps")),
                 ..TrafficData::default()
             }),
             Err(error) if is_unauthorized(&error) => {
@@ -840,12 +844,14 @@ fn parse_f64(value: Option<&String>) -> f64 {
         .and_then(|value| value.parse().ok())
         .unwrap_or_default()
 }
-fn parse_comma_floats(value: Option<&String>) -> Vec<f64> {
+/// Converts an online-monitor series, which AVM documents in bytes per second.
+fn parse_bit_rates(value: Option<&String>) -> Vec<f64> {
     value
         .map(|value| {
             value
                 .split(',')
-                .filter_map(|item| item.trim().parse().ok())
+                .filter_map(|item| item.trim().parse::<f64>().ok())
+                .map(|bytes| bytes * 8.0)
                 .collect()
         })
         .unwrap_or_default()

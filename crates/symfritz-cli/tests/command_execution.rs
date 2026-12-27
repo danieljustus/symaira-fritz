@@ -173,6 +173,22 @@ impl Drop for MockBox {
     }
 }
 
+#[test]
+fn public_line_values_name_the_rejected_login() {
+    let mock = MockBox::start();
+    for (command, expected) in [
+        ("dsl", "Noise Margin:   — (Up) / — (Down)"),
+        ("traffic", "8.00 kbit/s"),
+    ] {
+        let mut rejected = mock.command();
+        let output = mock.output(rejected.env("SYMFRITZ_USER", "rejected").arg(command));
+        let output = text(&output, command);
+        assert!(output.contains(expected), "{output}");
+        assert!(output.contains("login rejected"), "{output}");
+        assert!(!text(&mock.run(&[command]), command).contains("rejected"));
+    }
+}
+
 fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Result<bool> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -197,7 +213,7 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Resu
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_length = value.trim().parse().unwrap_or(0),
                 "soapaction" => soap_action = value.trim().trim_matches('"').to_owned(),
-                "authorization" => authorized = !value.trim().is_empty(),
+                "authorization" => authorized = !value.contains("username=\"rejected\""),
                 _ => {}
             }
         }
@@ -253,7 +269,7 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Resu
         return Ok(false);
     }
     if method == "POST" {
-        if !authorized {
+        if !authorized && !path.starts_with("/igdupnp/") {
             respond(
                 &mut stream,
                 "401 Unauthorized",
@@ -463,10 +479,15 @@ fn response_fields(path: &str, action: &str, request_body: &str) -> Vec<(&'stati
         ("/upnp/control/wandslifconfig1", "GetInfo") => vec![
             ("NewUpstreamNoiseMargin", "80".to_owned()),
             ("NewDownstreamNoiseMargin", "120".to_owned()),
-            ("NewUpstreamAttenuation", "30".to_owned()),
+            ("NewUpstreamAttenuation", "7".to_owned()),
             ("NewDownstreamAttenuation", "40".to_owned()),
         ],
-        ("/upnp/control/wancommonifconfig1", "GetCommonLinkProperties") => vec![
+        ("/igdupnp/control/WANCommonIFC1", "GetAddonInfos") => vec![
+            ("NewByteReceiveRate", "1000".to_owned()),
+            ("NewByteSendRate", "500".to_owned()),
+        ],
+        ("/igdupnp/control/WANCommonIFC1", "GetCommonLinkProperties")
+        | ("/upnp/control/wancommonifconfig1", "GetCommonLinkProperties") => vec![
             ("NewLayer1UpstreamMaxBitRate", "1000000".to_owned()),
             ("NewLayer1DownstreamMaxBitRate", "100000000".to_owned()),
         ],
@@ -678,17 +699,18 @@ fn read_commands_render_router_data_and_preserve_request_arguments() {
     assert_eq!(dsl["downstream_max_bit_rate"], 100_000_000);
     let dsl_text = text(&mock.run(&["dsl"]), "dsl");
     assert!(dsl_text.contains("Noise Margin:   8 dB (Up) / 12 dB (Down)"));
+    assert!(dsl_text.contains("Attenuation:    0.7 dB (Up) / 4 dB (Down)"));
     assert!(dsl_text.contains("Max Bit Rate:   1.00 Mbit/s (Up) / 100.00 Mbit/s (Down)"));
 
     let traffic = json(&mock.run(&["traffic", "--json"]), "traffic --json");
     assert_eq!(
         traffic["downstream_internet"],
-        serde_json::json!([1000.0, 2000.0])
+        serde_json::json!([8000.0, 16000.0])
     );
-    assert_eq!(traffic["upstream_guest"], serde_json::json!([9000.0]));
+    assert_eq!(traffic["upstream_guest"], serde_json::json!([72000.0]));
     let traffic_text = text(&mock.run(&["traffic"]), "traffic");
     assert!(traffic_text.contains("WAN Traffic Statistics:"));
-    assert!(traffic_text.contains("1.00 kbit/s"));
+    assert!(traffic_text.contains("8.00 kbit/s"));
 
     let calls = text(
         &mock.run(&["calls", "--type", "incoming", "--days", "3", "--limit", "1"]),
@@ -718,7 +740,9 @@ fn read_commands_render_router_data_and_preserve_request_arguments() {
     assert_eq!(all_calls.as_array().expect("calls array").len(), 1);
     let all_calls_text = text(&mock.run(&["calls", "--type", "all"]), "calls all");
     assert!(all_calls_text.contains("outgoing"), "{all_calls_text:?}");
-    assert!(all_calls_text.contains("+494444"), "{all_calls_text:?}");
+    // An outgoing call shows who was called, not the line used for it.
+    assert!(all_calls_text.contains("+495555"), "{all_calls_text:?}");
+    assert!(!all_calls_text.contains("+494444"), "{all_calls_text:?}");
     assert!(all_calls_text.contains("5s"), "{all_calls_text:?}");
     let limited_request = mock
         .requests()

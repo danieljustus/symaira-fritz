@@ -195,6 +195,37 @@
           "home-list-yaml": ["$.groups"]
         },
         "test": "scripts/cli-differential.py::run_suite home-list-aha/home-list-yaml"
+      },
+      {
+        "id": "CAP-TRAFFIC-BITS-PER-SECOND",
+        "cases": [
+          "traffic-yaml",
+          "traffic-watch"
+        ],
+        "kind": "bytes_to_bits",
+        "paths": {
+          "traffic-yaml": [
+            "$.downstream_internet",
+            "$.downstream_media",
+            "$.downstream_guest",
+            "$.upstream_realtime",
+            "$.upstream_high_priority",
+            "$.upstream_default_priority",
+            "$.upstream_low_priority",
+            "$.upstream_guest"
+          ],
+          "traffic-watch": [
+            "$.downstream_internet",
+            "$.downstream_media",
+            "$.downstream_guest",
+            "$.upstream_realtime",
+            "$.upstream_high_priority",
+            "$.upstream_default_priority",
+            "$.upstream_low_priority",
+            "$.upstream_guest"
+          ]
+        },
+        "test": "crates/symfritz-tr064/tests/remaining_capabilities.rs::dsl_and_traffic_match_authenticated_models_and_arguments"
       }
     ],
     "config_template_overrides": [
@@ -686,6 +717,34 @@
       "root_description_replacement": {
         "oracle": "Configure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
         "candidate": "Set up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead."
+      }
+    },
+    {
+      "id": "CAP-TRAFFIC-BITS-PER-SECOND",
+      "scope": {
+        "kind": "online-monitor-unit",
+        "cases": [
+          "traffic-yaml",
+          "traffic-watch"
+        ]
+      },
+      "surface": "traffic rates in text, JSON and YAML",
+      "reason": "Rust converts the online-monitor rates, which AVM documents in bytes per second, to the bits per second that the command prints; Go labelled the byte values as bits.",
+      "rationale": "Rust converts the online-monitor rates, which AVM documents in bytes per second, to the bits per second that the command prints; Go labelled the byte values as bits.",
+      "test": "crates/symfritz-tr064/tests/remaining_capabilities.rs::dsl_and_traffic_match_authenticated_models_and_arguments",
+      "rust_assertion": {
+        "path": "crates/symfritz-tr064/tests/remaining_capabilities.rs",
+        "test": "dsl_and_traffic_match_authenticated_models_and_arguments",
+        "command": [
+          "cargo",
+          "test",
+          "-p",
+          "symfritz-tr064",
+          "--test",
+          "remaining_capabilities",
+          "dsl_and_traffic_match_authenticated_models_and_arguments",
+          "--locked"
+        ]
       }
     }
   ]

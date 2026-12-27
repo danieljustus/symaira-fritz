@@ -1037,7 +1037,7 @@ def validate_policy(root: Path, policy: object) -> dict[str, Any]:
             not isinstance(rule, dict)
             or set(rule) != {"id", "cases", "kind", "paths", "test"}
             or rule.get("id") not in target_ids
-            or rule.get("kind") not in {"remove_one_terminal_z", "null_to_empty_array"}
+            or rule.get("kind") not in {"remove_one_terminal_z", "null_to_empty_array", "bytes_to_bits"}
             or not isinstance(rule.get("test"), str)
             or not rule["test"].strip()
         ):
@@ -1568,6 +1568,10 @@ def _structured_transform(label: str, value: Any, policy: dict[str, Any] | None,
         elif rule["kind"] == "null_to_empty_array":
             if current is None:
                 replacement = []
+        elif rule["kind"] == "bytes_to_bits":
+            # Only the oracle still reports bytes, so only its series change.
+            if side == "oracle" and isinstance(current, list):
+                replacement = [rate * 8 for rate in current]
         if replacement is not current:
             _set_path_value(transformed, tokens, replacement, f"{rule['id']} {label} {path}")
             changed += 1
@@ -2376,11 +2380,9 @@ def run_suite(go: str, rust: str, root: Path) -> None:
                 raise AssertionError("traffic watch emitted invalid NDJSON") from exc
             if any(not isinstance(snapshot, dict) for snapshot in left_snapshots + right_snapshots):
                 raise AssertionError("traffic watch emitted a non-object snapshot")
-            expected_snapshot = _normalize_structured(left_snapshots[0])
-            if any(
-                _normalize_structured(snapshot) != expected_snapshot
-                for snapshot in left_snapshots + right_snapshots
-            ):
+            left_snapshots = [_structured_transform("traffic-watch", snapshot, policy, "oracle") for snapshot in left_snapshots]
+            right_snapshots = [_structured_transform("traffic-watch", snapshot, policy, "candidate") for snapshot in right_snapshots]
+            if any(snapshot != left_snapshots[0] for snapshot in left_snapshots + right_snapshots):
                 raise AssertionError("traffic watch corresponding snapshots mismatch")
             print("PASS traffic-watch-json-cancel")
         for case in parse_validation(root):
