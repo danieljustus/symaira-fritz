@@ -319,7 +319,8 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         })?;
         for index in 0..count {
             let args = BTreeMap::from([(String::from("NewIndex"), index.to_string())]);
-            if let Ok(entry) = self.call(&Service::hosts(), "GetGenericHostEntry", &args) {
+            let entry = self.call(&Service::hosts(), "GetGenericHostEntry", &args);
+            if let Some(entry) = optional_row(entry)? {
                 hosts.push(Host::from_entry(&entry));
             }
         }
@@ -445,7 +446,8 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
                 String::from("NewAssociatedDeviceIndex"),
                 associated_index.to_string(),
             )]);
-            if let Ok(info) = self.call(&service, "GetGenericAssociatedDeviceInfo", &args) {
+            let info = self.call(&service, "GetGenericAssociatedDeviceInfo", &args);
+            if let Some(info) = optional_row(info)? {
                 clients.push(WlanClient {
                     radio_index: index,
                     mac: info
@@ -470,17 +472,15 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         Ok(clients)
     }
 
-    /// Aggregate clients in radio order. Ordinary radio failures are skipped,
-    /// but unsafe or unenumerable tables fail rather than appear complete.
+    /// Aggregate clients in radio order. A radio that reports a fault is skipped,
+    /// but a lost connection, a rejected login, or an unenumerable table fails
+    /// rather than appear complete.
     pub fn all_wlan_clients(&mut self, max_n: usize) -> Result<Vec<WlanClient>, ClientError> {
         let radios = self.radios(max_n)?;
         let mut clients = Vec::new();
         for radio in radios {
-            match self.wlan_clients(radio.index) {
-                Ok(mut radio_clients) => clients.append(&mut radio_clients),
-                Err(error @ ClientError::TableEnumeration(_)) => return Err(error),
-                Err(_) => {}
-            }
+            let radio_clients = self.wlan_clients(radio.index);
+            clients.extend(optional_row(radio_clients)?.unwrap_or_default());
         }
         Ok(clients)
     }
@@ -1094,6 +1094,16 @@ fn checked_table_count(value: Option<&String>, field: &str) -> Result<usize, Cli
 
 fn is_transport(error: &ClientError) -> bool {
     matches!(error_kind(error), ErrorKind::Transport | ErrorKind::Timeout)
+}
+
+/// Skips a row the box refuses, because tables change while they are read. A
+/// lost connection or a rejected login must not end in a shorter list.
+fn optional_row<T>(row: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
+    match row {
+        Ok(row) => Ok(Some(row)),
+        Err(error) if is_unauthorized(&error) || is_transport(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 impl StatusError {

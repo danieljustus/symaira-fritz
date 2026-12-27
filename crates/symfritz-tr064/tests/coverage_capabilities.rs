@@ -248,6 +248,37 @@ fn indexed_host_enumeration_skips_failed_rows_without_reordering_indices() {
 }
 
 #[test]
+fn lists_fail_when_the_box_stops_answering_or_rejects_the_login() {
+    // Without a queued response the fake transport reports a lost connection.
+    for rejection in [None, Some(401)] {
+        let broken = || {
+            rejection.map(|status| Response {
+                status,
+                ..Response::default()
+            })
+        };
+        let hosts = [
+            fault("401", "Invalid Action"),
+            soap("GetHostNumberOfEntries", &[("NewHostNumberOfEntries", "3")]),
+            soap("GetGenericHostEntry", &[("NewHostName", "first")]),
+        ];
+        let mut lost = client(hosts.into_iter().chain(broken()));
+        assert!(lost.hosts().is_err(), "hosts after {rejection:?}");
+
+        let clients = [
+            soap("GetTotalAssociations", &[("NewTotalAssociations", "2")]),
+            soap("GetGenericAssociatedDeviceInfo", &[]),
+        ];
+        let mut lost = client(clients.into_iter().chain(broken()));
+        assert!(lost.wlan_clients(1).is_err(), "clients after {rejection:?}");
+
+        let radio = [soap("GetInfo", &[("NewSSID", "main"), ("NewEnable", "1")])];
+        let mut lost = client(radio.into_iter().chain(broken()));
+        assert!(lost.all_wlan_clients(1).is_err(), "all after {rejection:?}");
+    }
+}
+
+#[test]
 fn radio_scan_stops_after_optional_unsupported_radio_but_propagates_first_failure() {
     let mut radio_client = client([
         soap("GetInfo", &[("NewSSID", "main"), ("NewEnable", "1")]),
