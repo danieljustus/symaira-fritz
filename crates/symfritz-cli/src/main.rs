@@ -2543,6 +2543,17 @@ mod tests {
     };
 
     #[test]
+    fn ports_named_by_the_user_must_be_open_on_the_router_too() {
+        let strict = |ports| {
+            let probes = super::custom_probes(ports, true);
+            assert!(!probes.is_empty());
+            probes.iter().all(|probe| !probe.optional)
+        };
+        assert!(strict(vec![8443]));
+        assert!(!strict(vec![]));
+    }
+
+    #[test]
     fn calls_show_the_other_end_and_never_the_own_line() {
         let own = "SIP: 98765";
         for (call_type, caller, called, name, expected) in [
@@ -2899,7 +2910,7 @@ fn custom_probes(ports: Vec<u16>, router: bool) -> Vec<symfritz_tr064::PortProbe
             port,
             label: String::from("custom"),
             probe_type: String::from("tcp"),
-            optional: router,
+            optional: false,
         })
         .collect()
 }

@@ -1821,6 +1821,12 @@ def _without_foreign_ports(label: str, result: Result) -> Result:
     return Result(result.code, json.dumps(report).encode(), result.stderr)
 
 
+def _failed_report(_label: str, result: Result) -> Result:
+    """Keep the report of a failed check; a second document with the error follows it."""
+    report, _ = json.JSONDecoder().raw_decode(result.stdout.decode())
+    return Result(result.code, json.dumps(report).encode(), result.stderr)
+
+
 def run_pair(
     server: StrictFakeBox,
     label: str,
@@ -2274,6 +2280,7 @@ def run_suite(go: str, rust: str, root: Path) -> None:
                     run_pair(discovery, "detect-success", go, rust, ["detect", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
                     run_pair(discovery, "config-detect-success", go, rust, ["config", "detect", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
                     run_pair(discovery, "diagnose-router-json", go, rust, ["diagnose", "router", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP}, normalize=_without_foreign_ports)
+                    run_pair(discovery, "diagnose-router-closed-port", go, rust, ["diagnose", "router", "--port", "1", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP}, normalize=_failed_report)
                     run_pair(discovery, "diagnose-router-output-json", go, rust, ["diagnose", "router", "--output", "json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP}, normalize=_without_foreign_ports)
                 finally:
                     discovery.shutdown()
