@@ -159,63 +159,39 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
     /// data collected before a total failure.
     #[allow(clippy::result_large_err)]
     pub fn status(&mut self) -> Result<Status, StatusFailure> {
-        let mut status = Status::default();
-        let mut errors = Vec::new();
-        let mut original_errors = Vec::new();
-
-        match self.call(&Service::device_info(), "GetInfo", &BTreeMap::new()) {
-            Ok(values) => {
-                status.model_name = values.get("NewModelName").cloned().unwrap_or_default();
-                status.firmware_version = values
-                    .get("NewSoftwareVersion")
-                    .cloned()
-                    .unwrap_or_default();
-                status.uptime = values.get("NewUpTime").cloned().unwrap_or_default();
-            }
-            Err(error) => {
-                original_errors.push(error.clone());
-                errors.push(StatusError::from_error("DeviceInfo", "GetInfo", &error));
-            }
-        }
-
-        match self.wan_connection_call("GetInfo") {
-            Ok(values) => {
-                status.connection_state = values
-                    .get("NewConnectionStatus")
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Err(error) => {
-                original_errors.push(error.clone());
-                errors.push(StatusError::from_error("WANConnection", "GetInfo", &error));
-            }
-        }
-        match self.wan_connection_call("GetExternalIPAddress") {
-            Ok(values) => {
-                status.external_ip = values
-                    .get("NewExternalIPAddress")
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            Err(error) => {
-                original_errors.push(error.clone());
-                errors.push(StatusError::from_error(
-                    "WANConnection",
-                    "GetExternalIPAddress",
-                    &error,
-                ));
-            }
-        }
-        match self.update_available() {
-            Ok(version) => status.update_available = version,
-            Err(error) => {
-                original_errors.push(error.clone());
-                errors.push(StatusError::from_error("UserInterface", "GetInfo", &error));
-            }
-        }
-
-        status.partial = !errors.is_empty();
-        status.errors = errors;
+        let mut failures = Vec::new();
+        let device = self.overview_part(&mut failures, "DeviceInfo", "GetInfo", |client| {
+            client.call(&Service::device_info(), "GetInfo", &BTreeMap::new())
+        });
+        let connection = self.overview_part(&mut failures, "WANConnection", "GetInfo", |client| {
+            client.wan_connection_call("GetInfo")
+        });
+        let address = self.overview_part(
+            &mut failures,
+            "WANConnection",
+            "GetExternalIPAddress",
+            |client| client.wan_connection_call("GetExternalIPAddress"),
+        );
+        let update_available = self.overview_part(
+            &mut failures,
+            "UserInterface",
+            "GetInfo",
+            Self::update_available,
+        );
+        let (errors, original_errors): (Vec<_>, Vec<_>) = failures.into_iter().unzip();
+        let value = |values: &BTreeMap<String, String>, name: &str| {
+            values.get(name).cloned().unwrap_or_default()
+        };
+        let status = Status {
+            model_name: value(&device, "NewModelName"),
+            firmware_version: value(&device, "NewSoftwareVersion"),
+            external_ip: value(&address, "NewExternalIPAddress"),
+            connection_state: value(&connection, "NewConnectionStatus"),
+            uptime: value(&device, "NewUpTime"),
+            update_available,
+            partial: !errors.is_empty(),
+            errors,
+        };
         let no_primary_data = status.model_name.is_empty()
             && status.firmware_version.is_empty()
             && status.external_ip.is_empty()
@@ -233,6 +209,25 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
             return Err(StatusFailure { status, source });
         }
         Ok(status)
+    }
+
+    /// Runs one part of the overview. Once the box stays silent or rejects the
+    /// login, the remaining parts report that too, without another request.
+    fn overview_part<V: Default>(
+        &mut self,
+        failures: &mut Vec<(StatusError, ClientError)>,
+        service: &str,
+        action: &str,
+        query: impl FnOnce(&mut Self) -> Result<V, ClientError>,
+    ) -> V {
+        let result = match failures.last() {
+            Some((_, error)) if is_final(error) => Err(error.clone()),
+            _ => query(self),
+        };
+        result.unwrap_or_else(|error| {
+            failures.push((StatusError::from_error(service, action, &error), error));
+            V::default()
+        })
     }
 
     /// Check whether a firmware upgrade is available.
@@ -277,8 +272,15 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
     /// unbounded index loop.
     pub fn hosts(&mut self) -> Result<Vec<Host>, ClientError> {
         match self.bulk_hosts() {
-            Ok(hosts) => Ok(hosts),
+            // The index can still answer if only the list file takes too long.
+            Err(error)
+                if is_final(&error)
+                    && (matches!(error, ClientError::Call { .. }) || is_unauthorized(&error)) =>
+            {
+                Err(error)
+            }
             Err(_) => self.hosts_from_index(),
+            hosts => hosts,
         }
     }
 
@@ -402,10 +404,11 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         // `max_n == 0` means "whatever the box advertises" — tri-band models
         // expose a fourth WLANConfiguration that the old fixed 1..=3 window hid.
         let indices: Vec<usize> = if max_n == 0 {
-            self.wlan_config_indices()
-                .ok()
-                .filter(|indices| !indices.is_empty())
-                .unwrap_or_else(|| (1..=3).collect())
+            match self.wlan_config_indices() {
+                Ok(indices) if !indices.is_empty() => indices,
+                Err(error) if is_final(&error) => return Err(error),
+                _ => (1..=3).collect(),
+            }
         } else {
             (1..=max_n).collect()
         };
@@ -1095,6 +1098,21 @@ fn checked_table_count(value: Option<&String>, field: &str) -> Result<usize, Cli
 
 fn is_transport(error: &ClientError) -> bool {
     matches!(error_kind(error), ErrorKind::Transport | ErrorKind::Timeout)
+}
+
+/// Reports whether another request would only repeat the failure: the box did
+/// not answer in time, or it rejected the login and blocks further ones. A
+/// single action that needs more rights is not final, and neither is a broken
+/// connection: a partial status still shows what the next one delivers.
+fn is_final(error: &ClientError) -> bool {
+    match error {
+        ClientError::Call { source, .. } => is_final(source),
+        ClientError::SoapFault { status, .. } => *status == 401,
+        _ => matches!(
+            error_kind(error),
+            ErrorKind::Unauthorized | ErrorKind::Timeout
+        ),
+    }
 }
 
 /// Skips a row the box refuses, because tables change while they are read. A

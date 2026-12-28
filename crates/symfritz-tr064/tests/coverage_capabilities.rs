@@ -278,6 +278,99 @@ fn lists_fail_when_the_box_stops_answering_or_rejects_the_login() {
     }
 }
 
+/// Never gives a useful answer and counts how often it was asked.
+struct Refusing {
+    rejects_login: bool,
+    requests: usize,
+}
+
+impl Transport for Refusing {
+    fn send(&mut self, _: Request) -> Result<Response, TransportError> {
+        self.requests += 1;
+        if !self.rejects_login {
+            return Err(TransportError("connection timed out".to_owned()));
+        }
+        let challenge = r#"Digest realm="box", nonce="n", qop="auth""#;
+        Ok(Response {
+            status: 401,
+            headers: [("www-authenticate".to_owned(), challenge.to_owned())].into(),
+            ..Response::default()
+        })
+    }
+}
+
+struct FixedCnonce;
+
+impl CnonceSource for FixedCnonce {
+    fn next_cnonce(&mut self) -> Result<String, String> {
+        Ok("c".to_owned())
+    }
+}
+
+#[test]
+fn a_silent_box_and_a_rejected_login_are_not_tried_again() {
+    type Command = (&'static str, fn(&mut Client<Refusing, FixedCnonce>) -> bool);
+    let commands: [Command; 3] = [
+        ("status", |client| client.status().is_err()),
+        ("hosts", |client| client.hosts().is_err()),
+        ("radios", |client| client.radios(0).is_err()),
+    ];
+    for (name, fails) in commands {
+        // Waiting twice doubles the time until the user sees the error.
+        let silent = Refusing {
+            rejects_login: false,
+            requests: 0,
+        };
+        let mut client = Client::new(silent, FixedCnonce, "http://fritz.box:49000", "u", "p");
+        assert!(fails(&mut client), "{name}");
+        assert_eq!(client.into_transport().requests, 1, "{name}");
+    }
+    for (name, fails) in &commands[..2] {
+        // The box blocks logins after failed attempts: one challenge, one login.
+        let rejecting = Refusing {
+            rejects_login: true,
+            requests: 0,
+        };
+        let mut client = Client::new(rejecting, FixedCnonce, "http://fritz.box:49000", "u", "p");
+        assert!(fails(&mut client), "{name}");
+        assert_eq!(client.into_transport().requests, 2, "{name}");
+    }
+}
+
+/// Names its host list, but takes too long to deliver the file.
+struct SlowList(FakeTransport);
+
+impl Transport for SlowList {
+    fn send(&mut self, request: Request) -> Result<Response, TransportError> {
+        if request.method == Method::Get {
+            return Err(TransportError("reading response: timed out".to_owned()));
+        }
+        self.0.send(request)
+    }
+}
+
+#[test]
+fn a_rejected_host_list_is_an_error_and_a_slow_one_is_read_by_index() {
+    let responses = [
+        soap(
+            "X_AVM-DE_GetHostListPath",
+            &[("NewHostListPath", "hosts.xml")],
+        ),
+        Response {
+            status: 401,
+            ..Response::default()
+        },
+        soap("GetHostNumberOfEntries", &[("NewHostNumberOfEntries", "0")]),
+    ];
+    let error = client(responses.clone()).hosts().unwrap_err();
+    assert_eq!(symfritz_tr064::error_kind(&error), ErrorKind::Unauthorized);
+
+    let [path, _, count] = responses;
+    let transport = SlowList(FakeTransport::new([path, count]));
+    let mut slow = Client::new(transport, NoCnonce, "http://fritz.box:49000/", "", "");
+    assert!(slow.hosts().unwrap().is_empty());
+}
+
 #[test]
 fn radio_scan_stops_after_optional_unsupported_radio_but_propagates_first_failure() {
     let mut radio_client = client([
