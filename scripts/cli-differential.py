@@ -719,14 +719,27 @@ def _trace(value: object, label: str) -> list[tuple[str, str, str]]:
     return trace
 
 
-HOSTS_PIN_HELP_ADDITIONS = {
-    "pin": "Always assign the same IPv4 address to a host (best-effort, fragile)",
-    "unpin": "Stop always assigning the same IPv4 address to a host (best-effort, fragile)",
-}
+# Commands that only the Rust CLI has: policy target, help page, policy field,
+# and each command with its description.
+HELP_ADDITIONS = (
+    ("CLI-FIRMWARE-EXTENSION", "symfritz", "root_help_additions", {
+        "firmware": "Check and install box-selected official firmware",
+    }),
+    ("CLI-DNS-EXTENSION", "symfritz", "root_help_additions", {
+        "dns": "Compare router, DHCP and client DNS paths for one selected name",
+    }),
+    ("CLI-PORTS-EXTENSION", "symfritz", "root_help_additions", {
+        "ports": "List the IPv4 port forwardings of the box",
+    }),
+    ("CLI-HOSTS-PIN-EXTENSION", "symfritz hosts", "hosts_help_additions", {
+        "pin": "Always assign the same IPv4 address to a host (best-effort, fragile)",
+        "unpin": "Stop always assigning the same IPv4 address to a host (best-effort, fragile)",
+    }),
+)
 
 FIRST_RUN_HELP_REPLACEMENT = {
-    "oracle": "Configure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
-    "candidate": "Set up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
+    "oracle": "  Session login   for AHA and (later) web-UI data scraping\n\nConfigure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
+    "candidate": "  Session login   for AHA and data the box only shows in its web UI\n\nSet up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
 }
 
 _POLICY_ID = re.compile(r"^[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+$")
@@ -745,6 +758,10 @@ _DIRECT_CASE_BINDINGS: dict[str, frozenset[str]] = {
     "MCP-FIRMWARE-EXTENSION": frozenset({"firmware-tools-extension"}),
     "CLI-DNS-EXTENSION": frozenset({"dns-help-extension"}),
     "CLI-HOSTS-PIN-EXTENSION": frozenset({"hosts-pin-help-extension"}),
+    "CLI-PORTS-EXTENSION": frozenset({"ports-help-extension", "ports-tool-extension"}),
+    "CLI-SERVICES-ACTIONS": frozenset({"services-actions"}),
+    "CLI-AUTH-TRUST-LIST": frozenset({"auth-trust-list"}),
+    "CLI-VERSION-CHECK-STRUCTURED": frozenset({"version-check-structured"}),
     "CLI-FIRST-RUN-LOGIN": frozenset({"first-run-root-help"}),
     "CAP-DIAGNOSE-DEFAULT-PORTS": frozenset({"diagnose-default-ports"}),
     "CLI-USAGE-LINE": frozenset({
@@ -1225,7 +1242,7 @@ def run_rust_assertions(root: Path, policy: dict[str, Any]) -> None:
                 f"{label}: Rust assertion failed with exit code {completed.returncode}"
             )
         _assertion_ran_one_test(completed.stdout + completed.stderr, assertion["test"], label)
-        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION", "CLI-FIRST-RUN-LOGIN"}:
+        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION", "CLI-PORTS-EXTENSION", "CLI-SERVICES-ACTIONS", "CLI-AUTH-TRUST-LIST", "CLI-VERSION-CHECK-STRUCTURED", "CLI-FIRST-RUN-LOGIN"}:
             for case in _DIRECT_CASE_BINDINGS[target["id"]]:
                 _mark_policy_case(policy, target["id"], case, label)
 
@@ -1262,35 +1279,23 @@ def compare_help_contract(label: str, expected: HelpContract, actual: HelpContra
         expected_description = expected_description.replace(replacement["oracle"], replacement["candidate"])
     if expected_description != actual.description:
         raise AssertionError(f"{label}: long description mismatch Go={expected_description!r} Rust={actual.description!r}")
-    if expected.usage != actual.usage:
-        raise AssertionError(f"{label}: positional usage mismatch Go={expected.usage!r} Rust={actual.usage!r}")
+    expected_usage = expected.usage
+    if path == "symfritz services":
+        if _policy_target(policy, "CLI-SERVICES-ACTIONS", label).get("usage_addition") != "[service]":
+            raise AssertionError(f"{label}: invalid services usage registration")
+        expected_usage = (("[service]",),)
+    if expected_usage != actual.usage:
+        raise AssertionError(f"{label}: positional usage mismatch Go={expected_usage!r} Rust={actual.usage!r}")
     expected_commands = {name: description for name, (description, _aliases) in expected.subcommands.items()}
     actual_commands = {name: description for name, (description, _aliases) in actual.subcommands.items()}
-    if path == "symfritz":
-        extension = _policy_target(policy, "CLI-FIRMWARE-EXTENSION", label)
-        additions = extension.get("root_help_additions")
-        if additions != {"firmware": "Check and install box-selected official firmware"}:
-            raise AssertionError(f"{label}: invalid firmware help extension registration")
+    for target_id, help_path, field, additions in HELP_ADDITIONS:
+        if path != help_path:
+            continue
+        if _policy_target(policy, target_id, label).get(field) != additions:
+            raise AssertionError(f"{label}: invalid {target_id} registration")
         for name, description in additions.items():
             if name in expected_commands or actual_commands.get(name) != description or actual.subcommands[name][1]:
-                raise AssertionError(f"{label}: unexpected firmware help extension")
-            actual_commands.pop(name)
-        extension = _policy_target(policy, "CLI-DNS-EXTENSION", label)
-        additions = extension.get("root_help_additions")
-        if not isinstance(additions, dict) or additions != {"dns": "Compare router, DHCP and client DNS paths for one selected name"}:
-            raise AssertionError(f"{label}: invalid DNS help extension registration")
-        for name, description in additions.items():
-            if name in expected_commands or actual_commands.get(name) != description or actual.subcommands[name][1]:
-                raise AssertionError(f"{label}: unexpected DNS help extension")
-            actual_commands.pop(name)
-    if path == "symfritz hosts":
-        extension = _policy_target(policy, "CLI-HOSTS-PIN-EXTENSION", label)
-        additions = extension.get("hosts_help_additions")
-        if additions != HOSTS_PIN_HELP_ADDITIONS:
-            raise AssertionError(f"{label}: invalid hosts pin help extension registration")
-        for name, description in additions.items():
-            if name in expected_commands or actual_commands.get(name) != description or actual.subcommands[name][1]:
-                raise AssertionError(f"{label}: unexpected hosts pin help extension")
+                raise AssertionError(f"{label}: unexpected {target_id} command")
             actual_commands.pop(name)
     if expected_commands != actual_commands:
         raise AssertionError(f"{label}: subcommands mismatch Go={expected_commands!r} Rust={actual_commands!r}")

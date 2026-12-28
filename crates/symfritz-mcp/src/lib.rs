@@ -63,6 +63,9 @@ pub trait Capabilities: Send {
     fn firmware_check(&mut self) -> Result<Value, String> {
         Err("firmware check unavailable".into())
     }
+    fn port_forwards(&mut self) -> Result<Value, String> {
+        Err("port forwardings unavailable".into())
+    }
     /// Called only after the protocol boundary validates explicit confirmation.
     fn firmware_install(&mut self, _verify: bool) -> Result<Value, String> {
         Err("firmware install unavailable".into())
@@ -256,11 +259,17 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             input_schema: json!({"type":"object","properties":{"confirm":{"type":"boolean","const":true},"verify":{"type":"boolean","default":false}},"required":["confirm"],"additionalProperties":false}),
             annotations: ToolAnnotations { open_world_hint: true, destructive_hint: true, explicit_false: Map::from_iter([("readOnlyHint".into(), json!(false)), ("idempotentHint".into(), json!(false))]), ..Default::default() },
         },
+        ToolDefinition {
+            name: "port_forwards".into(),
+            description: "List the IPv4 port forwardings from the internet to devices in the home network: name, enabled, protocol, external port, internal IP and port. Read-only; the box lets a device add forwardings only for itself.".into(),
+            input_schema: empty_schema(),
+            annotations: ToolAnnotations { read_only_hint: true, idempotent_hint: true, explicit_false: Map::from_iter([("openWorldHint".into(), json!(false)), ("destructiveHint".into(), json!(false))]), ..Default::default() },
+        },
     ]
 }
 
-/// Server-level instructions frozen from the Go implementation.
-pub const INSTRUCTIONS: &str = "Query and control an AVM FRITZ!Box: connection status, the LAN/WLAN host table, mesh topology, WLAN clients, and DECT smart-home actors. For 'is host X reachable' questions use diagnose. Use host_list to find a device's MAC/IP before wake_on_lan or home_switch.";
+/// Server-level instructions: which tool answers which question.
+pub const INSTRUCTIONS: &str = "Query and control an AVM FRITZ!Box: connection status, the LAN/WLAN host table, mesh topology, WLAN clients, IPv4 port forwardings, DECT smart-home actors, and firmware updates. For 'is host X reachable' questions use diagnose, for 'which ports are open to the internet' port_forwards. Use host_list to find a device's MAC/IP before wake_on_lan, and home_list to find an actor's AIN before home_switch.";
 
 /// A JSON-RPC server backed by an injectable capability implementation.
 pub struct Server<C> {
@@ -970,6 +979,7 @@ fn dispatch_tool<C: Capabilities + 'static>(
             capabilities.diagnose(host, &ports)
         }
         "mesh" => capabilities.mesh(),
+        "port_forwards" => capabilities.port_forwards(),
         "wlan_clients" => capabilities.wlan_clients(),
         "wake_on_lan" => {
             let args = parse_object(&arguments)?;
@@ -1191,7 +1201,7 @@ mod tests {
     #[test]
     fn tool_surface_is_frozen() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert_eq!(
             tools[..9]
                 .iter()
@@ -1531,7 +1541,7 @@ mod firmware_tests {
         .unwrap();
         let tools = tool_definitions();
         assert_eq!(
-            serde_json::to_value(tools[9..].iter().map(|t| &t.name).collect::<Vec<_>>()).unwrap(),
+            serde_json::to_value(tools[9..12].iter().map(|t| &t.name).collect::<Vec<_>>()).unwrap(),
             fixture["mcp_appended_tools"]
         );
         let status = serde_json::to_value(&tools[9]).unwrap();

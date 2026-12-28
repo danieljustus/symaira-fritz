@@ -43,6 +43,23 @@ fn version_json_matches_go_contract() {
 }
 
 #[test]
+fn structured_version_reports_the_update_check() {
+    // A development build has no release to compare with and asks nobody.
+    let output = run(&["version", "--check", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let version: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        version,
+        serde_json::json!({
+            "tool": "symfritz",
+            "version": "dev",
+            "schema_version": 1,
+            "update": {"available": false}
+        })
+    );
+}
+
+#[test]
 fn version_yaml_matches_go_contract() {
     let output = run(&["version", "--output", "yaml"]);
     assert_eq!(output.status.code(), Some(0));

@@ -686,6 +686,76 @@
       "hosts_help_additions": {"pin": "Always assign the same IPv4 address to a host (best-effort, fragile)", "unpin": "Stop always assigning the same IPv4 address to a host (best-effort, fragile)"}
     },
     {
+      "id": "CLI-PORTS-EXTENSION",
+      "scope": {
+        "kind": "ports-additive-surface",
+        "cases": ["ports-help-extension", "ports-tool-extension"],
+        "paths": ["symfritz", "symfritz ports"]
+      },
+      "surface": "CLI root help adds the read-only port forwarding list, MCP appends the matching tool",
+      "reason": "Finding out which ports the box forwards took one raw call per entry and the right guess between two WAN services. The command and the tool read the list in one step without changing any frozen command or tool.",
+      "rationale": "Finding out which ports the box forwards took one raw call per entry and the right guess between two WAN services. The command and the tool read the list in one step without changing any frozen command or tool.",
+      "test": "crates/symfritz-cli/tests/ports.rs::ports_surface_is_registered",
+      "rust_assertion": {
+        "path": "crates/symfritz-cli/tests/ports.rs",
+        "test": "ports_surface_is_registered",
+        "command": ["cargo", "test", "-p", "symfritz-cli", "--test", "ports", "ports_surface_is_registered", "--locked"]
+      },
+      "root_help_additions": {"ports": "List the IPv4 port forwardings of the box"}
+    },
+    {
+      "id": "CLI-SERVICES-ACTIONS",
+      "scope": {
+        "kind": "services-optional-argument",
+        "cases": ["services-actions"],
+        "paths": ["symfritz services"]
+      },
+      "surface": "services accepts an optional service name and then lists its actions and arguments",
+      "reason": "Raw calls needed the AVM documentation for the names of actions and arguments, although the box describes them itself. Without an argument the command is unchanged.",
+      "rationale": "Raw calls needed the AVM documentation for the names of actions and arguments, although the box describes them itself. Without an argument the command is unchanged.",
+      "test": "crates/symfritz-cli/tests/command_execution.rs::services_name_the_arguments_a_raw_call_needs",
+      "rust_assertion": {
+        "path": "crates/symfritz-cli/tests/command_execution.rs",
+        "test": "services_name_the_arguments_a_raw_call_needs",
+        "command": ["cargo", "test", "-p", "symfritz-cli", "--test", "command_execution", "services_name_the_arguments_a_raw_call_needs", "--locked"]
+      },
+      "usage_addition": "[service]"
+    },
+    {
+      "id": "CLI-AUTH-TRUST-LIST",
+      "scope": {
+        "kind": "auth-trust-without-reset",
+        "cases": ["auth-trust-list"],
+        "paths": ["symfritz auth trust"]
+      },
+      "surface": "auth trust without --reset lists the pinned certificates",
+      "reason": "The help promises to display the pins, but Go printed the help text again. --reset is unchanged.",
+      "rationale": "The help promises to display the pins, but Go printed the help text again. --reset is unchanged.",
+      "test": "crates/symfritz-cli/tests/command_execution.rs::auth_trust_lists_the_pinned_certificates",
+      "rust_assertion": {
+        "path": "crates/symfritz-cli/tests/command_execution.rs",
+        "test": "auth_trust_lists_the_pinned_certificates",
+        "command": ["cargo", "test", "-p", "symfritz-cli", "--test", "command_execution", "auth_trust_lists_the_pinned_certificates", "--locked"]
+      }
+    },
+    {
+      "id": "CLI-VERSION-CHECK-STRUCTURED",
+      "scope": {
+        "kind": "version-check-structured",
+        "cases": ["version-check-structured"],
+        "paths": ["symfritz version"]
+      },
+      "surface": "version --check adds the result to JSON and YAML",
+      "reason": "Go skipped the requested update check for structured output without a word. Without --check the payload is unchanged.",
+      "rationale": "Go skipped the requested update check for structured output without a word. Without --check the payload is unchanged.",
+      "test": "crates/symfritz-cli/tests/version.rs::structured_version_reports_the_update_check",
+      "rust_assertion": {
+        "path": "crates/symfritz-cli/tests/version.rs",
+        "test": "structured_version_reports_the_update_check",
+        "command": ["cargo", "test", "-p", "symfritz-cli", "--test", "version", "structured_version_reports_the_update_check", "--locked"]
+      }
+    },
+    {
       "id": "CLI-FIRST-RUN-LOGIN",
       "scope": {
         "kind": "root-help-description",
@@ -696,9 +766,9 @@
           "symfritz"
         ]
       },
-      "surface": "CLI root help setup paragraph",
-      "reason": "Issue #345 makes the root help recommend 'symfritz auth login' like the README and the generated config; SYMFRITZ_PASSWORD stays documented for CI and one-off use.",
-      "rationale": "Issue #345 makes the root help recommend 'symfritz auth login' like the README and the generated config; SYMFRITZ_PASSWORD stays documented for CI and one-off use.",
+      "surface": "CLI root help session line and setup paragraph",
+      "reason": "Issue #345 makes the root help recommend 'symfritz auth login' like the README and the generated config; SYMFRITZ_PASSWORD stays documented for CI and one-off use. The line about the session login no longer announces web UI data for later, because scrape and hosts pin use it already.",
+      "rationale": "Issue #345 makes the root help recommend 'symfritz auth login' like the README and the generated config; SYMFRITZ_PASSWORD stays documented for CI and one-off use. The line about the session login no longer announces web UI data for later, because scrape and hosts pin use it already.",
       "test": "crates/symfritz-cli/tests/cli_contract.rs::root_help_and_reference_recommend_auth_login",
       "rust_assertion": {
         "path": "crates/symfritz-cli/tests/cli_contract.rs",
@@ -715,8 +785,8 @@
         ]
       },
       "root_description_replacement": {
-        "oracle": "Configure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
-        "candidate": "Set up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead."
+        "oracle": "  Session login   for AHA and (later) web-UI data scraping\n\nConfigure the box once with 'symfritz config init', then set the password via\nthe SYMFRITZ_PASSWORD environment variable.",
+        "candidate": "  Session login   for AHA and data the box only shows in its web UI\n\nSet up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead."
       }
     },
     {

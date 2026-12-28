@@ -553,11 +553,17 @@ fn initialize_and_tool_list_expose_frozen_protocol_metadata_and_annotations() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let firmware: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/firmware/contracts.json"
-    ))
-    .unwrap();
-    assert_eq!(json!(names[9..]), firmware["mcp_appended_tools"]);
+    let appended: Vec<_> = [
+        include_str!("../../../tests/fixtures/firmware/contracts.json"),
+        include_str!("../../../tests/fixtures/ports/contracts.json"),
+    ]
+    .into_iter()
+    .flat_map(|fixture| {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        fixture["mcp_appended_tools"].as_array().unwrap().clone()
+    })
+    .collect();
+    assert_eq!(json!(names[9..]), json!(appended));
     assert_eq!(
         names[..9].to_vec(),
         [

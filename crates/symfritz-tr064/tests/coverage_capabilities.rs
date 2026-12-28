@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 
 use symfritz_tr064::{
-    CALL_ALL, Client, CnonceSource, ErrorKind, Method, Request, Response, Transport, TransportError,
+    CALL_ALL, Client, CnonceSource, ErrorKind, Method, PortForward, Request, Response, Service,
+    Transport, TransportError,
 };
 
 #[derive(Default)]
@@ -127,6 +128,138 @@ fn wan_ppp_fallback_is_only_used_for_unsupported_actions() {
             "urn:dslforum-org:service:UserInterface:1#GetInfo",
         ]
     );
+}
+
+fn port_mapping(port: &str, enabled: &str, remote_host: &str) -> Response {
+    soap(
+        "GetGenericPortMappingEntry",
+        &[
+            ("NewRemoteHost", remote_host),
+            ("NewExternalPort", port),
+            ("NewProtocol", "TCP"),
+            ("NewInternalPort", "443"),
+            ("NewInternalClient", "192.168.178.20"),
+            ("NewEnabled", enabled),
+            ("NewPortMappingDescription", "NAS"),
+            ("NewLeaseDuration", "0"),
+        ],
+    )
+}
+
+fn port_mapping_count(count: &str) -> Response {
+    soap(
+        "GetPortMappingNumberOfEntries",
+        &[("NewPortMappingNumberOfEntries", count)],
+    )
+}
+
+#[test]
+fn port_forwards_are_read_from_the_connection_in_use() {
+    let mut client = client([
+        fault("401", "Invalid Action"),
+        port_mapping_count("2"),
+        port_mapping("8443", "1", "0.0.0.0"),
+        port_mapping("9443", "0", "203.0.113.7"),
+    ]);
+    let nas = PortForward {
+        name: "NAS".to_owned(),
+        enabled: true,
+        protocol: "TCP".to_owned(),
+        external_port: 8443,
+        internal_ip: "192.168.178.20".to_owned(),
+        internal_port: 443,
+        remote_host: String::new(),
+    };
+    let restricted = PortForward {
+        enabled: false,
+        external_port: 9443,
+        remote_host: "203.0.113.7".to_owned(),
+        ..nas.clone()
+    };
+    assert_eq!(client.port_forwards().unwrap(), [nas, restricted]);
+
+    let requests = client.into_transport().requests;
+    assert!(requests[0].url.ends_with("/upnp/control/wanipconnection1"));
+    for (index, request) in requests[2..].iter().enumerate() {
+        assert!(request.url.ends_with("/upnp/control/wanpppconn1"));
+        let body = String::from_utf8_lossy(&request.body);
+        let argument = format!("<NewPortMappingIndex>{index}</NewPortMappingIndex>");
+        assert!(body.contains(&argument), "{body}");
+    }
+}
+
+#[test]
+fn port_forwards_fail_instead_of_ending_early() {
+    // The third request finds no response, like a connection that broke.
+    let responses = [port_mapping_count("2"), port_mapping("8443", "1", "")];
+    assert!(client(responses).port_forwards().is_err());
+
+    for count in ["4097", "many"] {
+        assert!(client([port_mapping_count(count)]).port_forwards().is_err());
+    }
+
+    for (entry, reason) in [
+        (fault("401", "Invalid Action"), "Invalid Action"),
+        (
+            fault("713", "SpecifiedArrayIndexInvalid"),
+            "run the command again",
+        ),
+        (get("<s:Envelope>"), "EOF"),
+        (soap("GetGenericPortMappingEntry", &[]), "NewEnabled"),
+        (port_mapping("8443", "yes", ""), "NewEnabled"),
+        (port_mapping("http", "1", ""), "NewExternalPort"),
+    ] {
+        let error = client([port_mapping_count("1"), entry])
+            .port_forwards()
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn service_actions_name_their_arguments() {
+    let description = "<root xmlns=\"urn:dslforum-org:device-1-0\"><device><serviceList>\
+        <service><serviceType>urn:dslforum-org:service:Hosts:1</serviceType><controlURL>/upnp/control/hosts</controlURL><SCPDURL>/hostsSCPD.xml</SCPDURL></service>\
+        <service><serviceType>urn:dslforum-org:service:WLANConfiguration:1</serviceType><controlURL>/upnp/control/wlanconfig1</controlURL></service>\
+        </serviceList></device></root>";
+    let actions = "<scpd xmlns=\"urn:dslforum-org:service-1-0\"><actionList>\
+        <action><name>Wake</name><argumentList>\
+        <argument><name>NewMode</name><direction>in</direction><relatedStateVariable>Mode</relatedStateVariable></argument>\
+        <argument><name>NewCount</name><direction>out</direction><relatedStateVariable>Count</relatedStateVariable></argument>\
+        </argumentList></action><action><name>Reset</name></action></actionList><serviceStateTable>\
+        <stateVariable><name>Mode</name><dataType>string</dataType><allowedValueList><allowedValue>LAN</allowedValue><allowedValue>WLAN</allowedValue></allowedValueList></stateVariable>\
+        <stateVariable><name>Count</name><dataType>ui2</dataType></stateVariable>\
+        </serviceStateTable></scpd>";
+    let mut client = client([get(description), get(actions), fault("404", "")]);
+    let found = client.service_actions(&Service::hosts()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&found).unwrap(),
+        serde_json::json!([
+            {
+                "name": "Wake",
+                "inputs": [{"name": "NewMode", "type": "string", "allowed": ["LAN", "WLAN"]}],
+                "outputs": [{"name": "NewCount", "type": "ui2"}]
+            },
+            {"name": "Reset", "inputs": [], "outputs": []}
+        ])
+    );
+
+    let missing = client.service_actions(&Service::hosts()).unwrap_err();
+    assert!(missing.to_string().contains("/hostsSCPD.xml"), "{missing}");
+    let undescribed = client.service_by_name("WLANConfiguration").unwrap();
+    assert!(client.service_actions(&undescribed).is_err());
+
+    let requests = client.into_transport().requests;
+    let urls: Vec<_> = requests.iter().map(|request| &request.url).collect();
+    assert_eq!(
+        urls,
+        [
+            "http://fritz.box:49000/tr64desc.xml",
+            "http://fritz.box:49000/hostsSCPD.xml",
+            "http://fritz.box:49000/hostsSCPD.xml",
+        ]
+    );
+    assert!(requests.iter().all(|request| request.headers.is_empty()));
 }
 
 #[test]

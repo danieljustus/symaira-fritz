@@ -292,15 +292,24 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Resu
             action: action.clone(),
             body: body.clone(),
         });
-        if path == "/upnp/control/x_homeauto"
-            && action == "GetGenericDeviceInfos"
-            && body.contains("<NewIndex>1</NewIndex>")
-        {
+        let refusal = match (path.as_str(), action.as_str()) {
+            ("/upnp/control/x_homeauto", "GetGenericDeviceInfos")
+                if body.contains("<NewIndex>1</NewIndex>") =>
+            {
+                Some("NoSuchEntry")
+            }
+            // The box refuses port forwardings on the service that is not in use.
+            ("/upnp/control/wanipconnection1", action) if action.contains("PortMapping") => {
+                Some("Invalid Action")
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
             respond(
                 &mut stream,
                 "500 Internal Server Error",
                 "text/xml",
-                &fault("NoSuchEntry"),
+                &fault(refusal),
                 &[],
             )?;
         } else {
@@ -336,6 +345,8 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Resu
         ("text/xml", call_list())
     } else if path.starts_with("/log.lua") {
         ("text/xml", event_log())
+    } else if path == "/wanpppconn1SCPD.xml" {
+        ("text/xml", port_mapping_actions())
     } else {
         ("text/plain", "fixture route not found".to_owned())
     };
@@ -370,6 +381,7 @@ fn description() -> String {
         ("DeviceInfo:1", "deviceinfo"),
         ("UserInterface:1", "userif"),
         ("WANIPConnection:1", "wanipconnection1"),
+        ("WANPPPConnection:1", "wanpppconn1"),
         ("Hosts:1", "hosts"),
         ("WANDSLInterfaceConfig:1", "wandslifconfig1"),
         ("WANCommonInterfaceConfig:1", "wancommonifconfig1"),
@@ -381,7 +393,7 @@ fn description() -> String {
     .into_iter()
     .map(|(name, path)| {
         format!(
-            "<service><serviceType>urn:dslforum-org:service:{name}</serviceType><controlURL>/upnp/control/{path}</controlURL></service>"
+            "<service><serviceType>urn:dslforum-org:service:{name}</serviceType><controlURL>/upnp/control/{path}</controlURL><SCPDURL>/{path}SCPD.xml</SCPDURL></service>"
         )
     })
     .chain((1..=4).map(|index| {
@@ -519,6 +531,33 @@ fn response_fields(path: &str, action: &str, request_body: &str) -> Vec<(&'stati
             ("NewProductName", "Smart Plug".to_owned()),
             ("NewFirmwareVersion", "1.2".to_owned()),
         ],
+        ("/upnp/control/wanpppconn1", "GetPortMappingNumberOfEntries") => {
+            vec![("NewPortMappingNumberOfEntries", "6".to_owned())]
+        }
+        ("/upnp/control/wanpppconn1", "GetGenericPortMappingEntry") => {
+            let index = xml_value(request_body, "NewPortMappingIndex").unwrap_or_default();
+            let entry = [
+                "UDP|51820|51820|192.0.2.54|1|0.0.0.0|WireGuard",
+                "UDP|50000|50000|192.0.2.65|1|0.0.0.0|video",
+                "UDP|50001|50001|192.0.2.65|1|0.0.0.0|video",
+                "UDP|50002|50002|192.0.2.65|1|0.0.0.0|video",
+                "TCP|8443|443|192.0.2.20|0|203.0.113.7|NAS &amp; Backup",
+                // The box names neither a protocol nor a description.
+                "|0|0|192.0.2.30|1||",
+            ][index.parse::<usize>().unwrap()];
+            [
+                "NewProtocol",
+                "NewExternalPort",
+                "NewInternalPort",
+                "NewInternalClient",
+                "NewEnabled",
+                "NewRemoteHost",
+                "NewPortMappingDescription",
+            ]
+            .into_iter()
+            .zip(entry.split('|').map(str::to_owned))
+            .collect()
+        }
         (path, "GetInfo") if path.starts_with("/upnp/control/wlanconfig") => {
             let index = path.strip_prefix("/upnp/control/wlanconfig").unwrap_or("1");
             vec![
@@ -552,6 +591,12 @@ fn soap(action: &str, values: &[(&str, String)]) -> String {
 fn fault(description: &str) -> String {
     format!(
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>{description}</faultstring></s:Fault></s:Body></s:Envelope>"
+    )
+}
+
+fn port_mapping_actions() -> String {
+    String::from(
+        "<scpd xmlns=\"urn:dslforum-org:service-1-0\"><actionList><action><name>GetGenericPortMappingEntry</name><argumentList><argument><name>NewPortMappingIndex</name><direction>in</direction><relatedStateVariable>PortMappingNumberOfEntries</relatedStateVariable></argument><argument><name>NewExternalPort</name><direction>out</direction><relatedStateVariable>ExternalPort</relatedStateVariable></argument><argument><name>NewProtocol</name><direction>out</direction><relatedStateVariable>PortMappingProtocol</relatedStateVariable></argument></argumentList></action><action><name>DeletePortMapping</name><argumentList><argument><name>NewExternalPort</name><direction>in</direction><relatedStateVariable>ExternalPort</relatedStateVariable></argument><argument><name>NewProtocol</name><direction>in</direction><relatedStateVariable>PortMappingProtocol</relatedStateVariable></argument></argumentList></action></actionList><serviceStateTable><stateVariable><name>PortMappingNumberOfEntries</name><dataType>ui2</dataType></stateVariable><stateVariable><name>ExternalPort</name><dataType>ui2</dataType></stateVariable><stateVariable><name>PortMappingProtocol</name><dataType>string</dataType><allowedValueList><allowedValue>TCP</allowedValue><allowedValue>UDP</allowedValue></allowedValueList></stateVariable></serviceStateTable></scpd>",
     )
 }
 
@@ -1069,6 +1114,101 @@ fn diagnose_uses_local_probe_and_reports_host_and_port_results() {
             .body
             .contains("<NewIPAddress>127.0.0.1</NewIPAddress>")
     );
+}
+
+#[test]
+fn ports_lists_the_forwardings_of_the_connection_in_use() {
+    let mock = MockBox::start();
+    let table = "\
+PROTO PORT        TARGET                      STATE NAME
+UDP   51820       192.0.2.54:51820            on    WireGuard
+UDP   50000-50002 192.0.2.65:50000-50002      on    video
+TCP   8443        192.0.2.20:443              off   NAS & Backup (only from 203.0.113.7)
+—     0           192.0.2.30:0                on    —
+";
+    assert_eq!(text(&mock.run(&["ports"]), "ports"), table);
+    assert_eq!(text(&mock.run(&["port"]), "port"), table);
+
+    let ports = json(&mock.run(&["ports", "--json"]), "ports --json");
+    assert_eq!(ports.as_array().unwrap().len(), 6);
+    assert_eq!(
+        ports[0],
+        serde_json::json!({
+            "name": "WireGuard",
+            "enabled": true,
+            "protocol": "UDP",
+            "external_port": 51820,
+            "internal_ip": "192.0.2.54",
+            "internal_port": 51820
+        })
+    );
+    assert_eq!(ports[4]["remote_host"], "203.0.113.7");
+}
+
+#[test]
+fn services_name_the_arguments_a_raw_call_needs() {
+    let mock = MockBox::start();
+    let without_login = |args: &[&str]| {
+        let mut command = mock.command();
+        mock.output(command.args(args).env_remove("SYMFRITZ_PASSWORD"))
+    };
+    assert_eq!(
+        text(&without_login(&["services", "wanppp"]), "services wanppp"),
+        "\
+urn:dslforum-org:service:WANPPPConnection:1
+Run an action with: symfritz call wanppp <action> [Key=Value ...]
+
+GetGenericPortMappingEntry NewPortMappingIndex=<ui2>
+  returns NewExternalPort, NewProtocol
+
+DeletePortMapping NewExternalPort=<ui2> NewProtocol=<TCP|UDP>
+"
+    );
+    let output = without_login(&["services", "WANPPPConnection", "--json"]);
+    let actions = json(&output, "services --json");
+    assert_eq!(
+        actions[1]["inputs"][1],
+        serde_json::json!({"name": "NewProtocol", "type": "string", "allowed": ["TCP", "UDP"]})
+    );
+
+    let unknown = without_login(&["services", "nonsense"]);
+    assert_eq!(unknown.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown service \"nonsense\""));
+
+    // The refusal of the service that is not in use leads to the other one.
+    let refused = mock.run(&["call", "wanip", "GetPortMappingNumberOfEntries"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("the other WAN service, wanppp."), "{error}");
+}
+
+#[test]
+fn auth_trust_lists_the_pinned_certificates() {
+    let mock = MockBox::start();
+    let empty = text(&mock.run(&["auth", "trust"]), "auth trust");
+    assert!(empty.starts_with("No certificates pinned yet."), "{empty}");
+    assert_eq!(
+        json(&mock.run(&["auth", "trust", "--json"]), "auth trust"),
+        serde_json::json!([])
+    );
+
+    let config = mock.home.join(".config/symfritz");
+    std::fs::create_dir_all(&config).unwrap();
+    let pins = config.join("pins.json");
+    std::fs::write(&pins, r#"{"pins":{"fritz.box":"c2FtcGxl"}}"#).unwrap();
+    assert_eq!(
+        text(&mock.run(&["auth", "trust"]), "auth trust"),
+        "HOST                     PIN\nfritz.box                c2FtcGxl\n"
+    );
+    assert_eq!(
+        json(&mock.run(&["auth", "trust", "--json"]), "auth trust"),
+        serde_json::json!([{"host": "fritz.box", "pin": "c2FtcGxl"}])
+    );
+
+    std::fs::write(&pins, "{").unwrap();
+    let unreadable = mock.run(&["auth", "trust"]);
+    assert_eq!(unreadable.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unreadable.stderr).contains("pins.json"));
 }
 
 #[test]

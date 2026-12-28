@@ -4,7 +4,9 @@
 //! Poll deadlines stop new calls; an in-flight synchronous call remains bounded
 //! by the configured transport timeout. Injected transports must also be bounded.
 use crate::{
-    Client, ClientError, CnonceSource, Service, Transport, parse_description, validate_request_url,
+    Client, ClientError, CnonceSource, Service, Transport,
+    discovery::{parse_actions, parse_services},
+    validate_request_url,
 };
 use serde::Serialize;
 use std::{
@@ -276,54 +278,36 @@ impl<T: Transport, C: CnonceSource> Client<FirmwareTransport<T>, C> {
         let xml = self
             .authenticated_get_with_limit(&format!("{}/tr64desc.xml", self.base_url()), 4 << 20)?
             .body;
-        let services = parse_description(&xml).map_err(ClientError::from)?;
-        let ui = services
+        let services = parse_services(&xml).map_err(ClientError::from)?;
+        let (ui, scpd) = services
             .iter()
-            .find(|s| s.service_type == UI)
+            .find(|(s, _)| s.service_type == UI)
             .cloned()
             .ok_or_else(|| {
                 FirmwareError::Unsupported("UserInterface:1 is not advertised".into())
             })?;
-        let device = services
+        let (device, _) = services
             .into_iter()
-            .find(|s| s.service_type == DEVICE)
+            .find(|(s, _)| s.service_type == DEVICE)
             .ok_or_else(|| FirmwareError::Unsupported("DeviceInfo:1 is not advertised".into()))?;
-        let input = std::str::from_utf8(&xml)
-            .map_err(|_| FirmwareError::Unsafe("invalid discovery encoding".into()))?;
-        let doc = roxmltree::Document::parse(input)
-            .map_err(|_| FirmwareError::Unsafe("invalid discovery XML".into()))?;
-        let scpd = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("service"))
-            .find(|n| {
-                n.children()
-                    .any(|c| c.has_tag_name("serviceType") && c.text() == Some(UI))
-            })
-            .and_then(|n| n.children().find(|c| c.has_tag_name("SCPDURL")))
-            .and_then(|n| n.text())
-            .ok_or_else(|| FirmwareError::Unsupported("UserInterface SCPDURL is missing".into()))?;
+        if scpd.is_empty() {
+            return Err(FirmwareError::Unsupported(
+                "UserInterface SCPDURL is missing".into(),
+            ));
+        }
         let origin = url::Url::parse(self.base_url())
             .map_err(|_| FirmwareError::Unsafe("invalid origin".into()))?;
         let url = origin
-            .join(scpd)
+            .join(&scpd)
             .map_err(|_| FirmwareError::Unsafe("invalid SCPDURL".into()))?;
         validate_request_url(&origin, &url)
             .map_err(|_| FirmwareError::Unsafe("SCPDURL outside router origin".into()))?;
         b.boundary(cancel)?;
         let response = self.authenticated_get_with_limit(url.as_str(), 1 << 20)?;
-        let input = std::str::from_utf8(&response.body)
-            .map_err(|_| FirmwareError::Unsafe("invalid SCPD encoding".into()))?;
-        let doc = roxmltree::Document::parse(input)
-            .map_err(|_| FirmwareError::Unsafe("invalid SCPD XML".into()))?;
-        let actions = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("action"))
-            .filter_map(|n| {
-                n.children()
-                    .find(|c| c.has_tag_name("name"))
-                    .and_then(|n| n.text())
-                    .map(str::to_owned)
-            })
+        let actions = parse_actions(&response.body)
+            .map_err(|_| FirmwareError::Unsafe("invalid SCPD XML".into()))?
+            .into_iter()
+            .map(|action| action.name)
             .collect();
         Ok(Endpoints {
             ui,

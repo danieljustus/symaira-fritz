@@ -8,6 +8,7 @@ mod discovery;
 pub mod dns;
 pub mod firmware;
 mod homeauto;
+mod port_forwards;
 mod safeurl;
 mod soap;
 mod transport;
@@ -24,8 +25,11 @@ pub use capabilities::{
 pub use client::{
     Client, ClientError, CnonceSource, Method, Request, Response, Transport, TransportError,
 };
-pub use discovery::{DiscoveryError, Service, find_service_by_name, parse_description};
+pub use discovery::{
+    Action, Argument, DiscoveryError, Service, find_service_by_name, parse_description,
+};
 pub use homeauto::{HomeautoDevice, homeauto_service};
+pub use port_forwards::PortForward;
 pub use safeurl::{
     SafeUrlError, redact_error_message, redact_raw_url, redact_url, validate_request_url,
 };

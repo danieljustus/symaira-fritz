@@ -27,12 +27,10 @@ signet and existing CLI/repository identifiers remain unchanged.
 ## Why symfritz
 
 - **Single binary, no dependencies**: supports macOS Apple Silicon and Linux amd64/arm64 (static, any distribution)
-- **Speaks documented interfaces only** (TR-064, AHA-HTTP) — no reverse-engineering required
+- **Speaks documented interfaces** (TR-064, AHA-HTTP); only `scrape`, `hosts pin` and `status --cpu` use undocumented pages of the web UI
 - **End-to-end diagnosis in one command** — `symfritz diagnose <host>` checks box entry, activity, LAN/WLAN, DNS, and TCP ports
 - **Secure credential handling** — resolves from env, symvault, or macOS Keychain; never stores plaintext by default
-- **MCP server for AI agents** — exposes all capabilities as a stdio MCP server
-
-It speaks the FRITZ!Box's documented interfaces, no reverse-engineering required:
+- **MCP server for AI agents** — answers questions about the home network over stdio, see [MCP server](#mcp-server)
 
 | Interface | Used for | Endpoint |
 |-----------|----------|----------|
@@ -47,11 +45,12 @@ It speaks the FRITZ!Box's documented interfaces, no reverse-engineering required
 ## Capabilities
 
 - **Session auth** — modern PBKDF2 (FRITZ!OS 7.24+) *and* legacy MD5 challenge-response, with automatic re-login on session expiry.
-- **TR-064** — generic action calls with HTTP digest auth, plus `tr64desc.xml` service discovery (`symfritz services`).
+- **TR-064** — generic action calls with HTTP digest auth, plus a list of all services the box offers and their actions (`symfritz services`).
 - **Hosts** — first-class host table: `list`, `active`, `get` by name/MAC/IP.
 - **Detect** — find FRITZ!Box on local network when `fritz.box` resolves to a public IP.
 - **Diagnose** — end-to-end host reachability (box entry → active → LAN/WLAN → DNS → TCP ports).
 - **Doctor** — validate the local config, credential resolution, TR-064 discovery, session login, and optional AHA access.
+- **Port forwardings** — which ports the box forwards from the internet, and to which device (`symfritz ports`).
 - **Mesh** — topology of nodes, repeaters, and links.
 - **WLAN** — radios, associated clients, guest-network status/toggle.
 - **Wake-on-LAN** — by host name/IP or explicit MAC.
@@ -154,8 +153,9 @@ it on subsequent calls.
   plain HTTP with a warning.
 - Set `use_tls = false` in `~/.config/symfritz/config.toml` to disable TLS entirely.
 - Set `insecure_tls = true` to skip certificate verification without pinning.
-- Use `symfritz auth trust --reset <host>` to reset a recorded certificate pin,
-  for example after a factory reset. The error message names this command.
+- `symfritz auth trust` lists the recorded pins. Use
+  `symfritz auth trust --reset <host>` to reset one, for example after a factory
+  reset. The error message names this command.
 
 ## Usage
 
@@ -171,6 +171,7 @@ symfritz diagnose router                    # detect and diagnose local router
 symfritz doctor                             # verify the local setup and box access
 symfritz hosts list                         # all known network devices
 symfritz hosts pin macmini                   # always assign the same IPv4 (data.lua, best-effort)
+symfritz ports                              # port forwardings from the internet to your devices
 symfritz wlan radios                        # WLAN SSIDs, channels, state
 symfritz traffic                            # current WAN traffic rates
 symfritz traffic --watch --interval 5s       # live WAN traffic monitoring
@@ -240,15 +241,40 @@ you name with `--port` must be open.
 
 ### Raw TR-064 service names
 
+`symfritz services` lists the services of your box, and `symfritz services <name>`
+the actions of one service with their arguments. The box describes them itself, so
+neither needs a password:
+
+```bash
+$ symfritz services wanppp
+urn:dslforum-org:service:WANPPPConnection:1
+Run an action with: symfritz call wanppp <action> [Key=Value ...]
+...
+GetGenericPortMappingEntry NewPortMappingIndex=<ui2>
+  returns NewRemoteHost, NewExternalPort, NewProtocol, NewInternalPort, ...
+```
+
 Shortcuts: `deviceinfo`, `wanip`, `wanppp`, `wancommon`, `hosts`, `wlan1`. Any
 other name is resolved through `tr64desc.xml` discovery, so `call` reaches every
 action the box advertises.
 
 ## MCP server
 
-`symfritz mcp` starts a stdio MCP server that exposes the FRITZ!Box capabilities
-to AI agents such as Hermes. Tool results are returned as compact JSON text to
-keep the token cost for the calling model low.
+`symfritz mcp` starts a stdio MCP server for AI agents such as Hermes. Tool
+results are returned as compact JSON text to keep the token cost for the calling
+model low.
+
+| Question or task | Tool |
+|---|---|
+| Is the box online, which address does it have? | `status` |
+| Which devices are in the network? | `host_list`, `host_get`, `wlan_clients`, `mesh` |
+| Why can I not reach a device? | `diagnose` |
+| Which ports are open to the internet? | `port_forwards` |
+| Wake a computer | `wake_on_lan` |
+| Smart-home actors | `home_list`, `home_switch` |
+| Firmware updates | `firmware_status`, `firmware_check`, `firmware_install` |
+
+Phone, event log, DSL and traffic are available on the command line only.
 
 The server starts without credentials and resolves the password on the first
 tool call. If that fails (for example while the SymVault session is locked),
@@ -279,18 +305,17 @@ mcp_servers:
 
 ### Smoke test
 
-After registering, verify the server starts and exposes the expected tools:
+This command starts the server, asks for its tools and ends again. It needs
+neither a password nor a box:
 
 ```bash
-$ SYMFRITZ_HOST=192.168.188.1 symfritz mcp
-initialize: OK
-serverInfo.name: symfritz
-serverInfo.version: <version>
-tools/list: 9 tools
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke-test","version":"0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | symfritz mcp
 ```
 
-The expected tools are `status`, `host_list`, `host_get`, `diagnose`, `mesh`,
-`wlan_clients`, `wake_on_lan`, `home_list`, and `home_switch`.
+It prints two lines of JSON: the name and version of the server, then the tools
+from the table above.
 
 ## Ecosystem
 
@@ -420,11 +445,11 @@ adapter and workflow, a bounded inner transport, and no automatic fallback.
 The adapter only forwards requests, checks cancellation and validates SOAP
 responses; authentication and HTTP remain with the existing client/transport.
 
-MCP appends `firmware_status`, `firmware_check` and `firmware_install` after the
-original nine tools. Refresh is annotated as a mutation. Installation is
-annotated destructive, non-idempotent and open-world; it requires explicit user
-consent after the backup/connectivity preflight and `{"confirm":true}` (optionally
-`"verify":true`). Tool annotations do not grant consent.
+MCP offers `firmware_status`, `firmware_check` and `firmware_install`. Refresh is
+annotated as a mutation. Installation is annotated destructive, non-idempotent and
+open-world; it requires explicit user consent after the backup/connectivity
+preflight and `{"confirm":true}` (optionally `"verify":true`). Tool annotations do
+not grant consent.
 
 **Manual acceptance gate — unperformed:** automated tests use mock responses;
 no real router installation was performed for this feature. A human must

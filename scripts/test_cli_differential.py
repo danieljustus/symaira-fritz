@@ -81,41 +81,38 @@ class CliDifferentialTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"invalid byte stream"):
             MODULE.validate_policy(ROOT, mutated)
 
-    def test_firmware_help_extension_is_explicit_and_rejects_extra_commands(self) -> None:
-        base = MODULE.HelpContract("description", (), {}, (), {}, {})
-        actual = MODULE.HelpContract("description", (), {"firmware": ("Check and install box-selected official firmware", ()), "dns": ("Compare router, DHCP and client DNS paths for one selected name", ())}, (), {}, {})
-        def compare(candidate):
-            MODULE.compare_help_contract("firmware", base, candidate, base, candidate, "symfritz", (), (), {"symfritz": base}, {"symfritz": candidate}, self.policy)
-        compare(actual)
-        with self.assertRaisesRegex(AssertionError, "unexpected firmware"):
-            compare(MODULE.HelpContract("description", (), {}, (), {}, {}))
-        with self.assertRaisesRegex(AssertionError, "unexpected firmware"):
-            compare(MODULE.HelpContract("description", (), {"firmware": ("wrong", ())}, (), {}, {}))
+    ROOT_ADDITIONS = {
+        name: (description, ())
+        for _target, path, _field, additions in MODULE.HELP_ADDITIONS
+        if path == "symfritz"
+        for name, description in additions.items()
+    }
 
-    def test_dns_help_extension_rejects_missing_changed_and_extra_commands(self) -> None:
-        base = MODULE.HelpContract("description", (), {}, (), {}, {})
-        actual = MODULE.HelpContract("description", (), {"firmware": ("Check and install box-selected official firmware", ()), "dns": ("Compare router, DHCP and client DNS paths for one selected name", ())}, (), {}, {})
-        def compare(candidate):
-            MODULE.compare_help_contract("dns", base, candidate, base, candidate, "symfritz", (), (), {"symfritz": base}, {"symfritz": candidate}, self.policy)
-        compare(actual)
-        firmware = {"firmware": actual.subcommands["firmware"]}
-        for commands in [firmware, {**firmware, "dns": ("wrong", ())}, {**firmware, "dns": (actual.subcommands["dns"][0], ("alias",))}]:
-            with self.assertRaisesRegex(AssertionError, "unexpected DNS"):
-                compare(MODULE.HelpContract("description", (), commands, (), {}, {}))
+    def compare_root_help(self, oracle: str, candidate: str, commands: dict) -> None:
+        base = MODULE.HelpContract(oracle, (), {}, (), {}, {})
+        actual = MODULE.HelpContract(candidate, (), commands, (), {}, {})
+        MODULE.compare_help_contract("help", base, actual, base, actual, "symfritz", (), (), {"symfritz": base}, {"symfritz": actual}, self.policy)
+
+    def test_help_extensions_reject_missing_changed_and_extra_commands(self) -> None:
+        def compare(commands: dict) -> None:
+            self.compare_root_help("description", "description", commands)
+        approved = self.ROOT_ADDITIONS
+        compare(approved)
+        for name, (description, _aliases) in approved.items():
+            missing = {key: value for key, value in approved.items() if key != name}
+            for commands in (missing, {**approved, name: ("wrong", ())}, {**approved, name: (description, ("alias",))}):
+                with self.assertRaisesRegex(AssertionError, "unexpected CLI-"):
+                    compare(commands)
         with self.assertRaisesRegex(AssertionError, "subcommands mismatch"):
-            compare(MODULE.HelpContract("description", (), {**actual.subcommands, "rogue": ("extra", ())}, (), {}, {}))
+            compare({**approved, "rogue": ("extra", ())})
 
     def test_first_run_help_replacement_accepts_only_the_approved_text(self) -> None:
         replacement = MODULE.FIRST_RUN_HELP_REPLACEMENT
-        commands = {"firmware": ("Check and install box-selected official firmware", ()), "dns": ("Compare router, DHCP and client DNS paths for one selected name", ())}
-        base = MODULE.HelpContract("Intro\n\n" + replacement["oracle"], (), {}, (), {}, {})
-        def compare(description):
-            candidate = MODULE.HelpContract(description, (), commands, (), {}, {})
-            MODULE.compare_help_contract("first-run", base, candidate, base, candidate, "symfritz", (), (), {"symfritz": base}, {"symfritz": candidate}, self.policy)
-        compare("Intro\n\n" + replacement["candidate"])
-        for description in (base.description, "Other\n\n" + replacement["candidate"]):
+        oracle = "Intro\n\n" + replacement["oracle"]
+        self.compare_root_help(oracle, "Intro\n\n" + replacement["candidate"], self.ROOT_ADDITIONS)
+        for description in (oracle, "Other\n\n" + replacement["candidate"]):
             with self.assertRaisesRegex(AssertionError, "long description mismatch"):
-                compare(description)
+                self.compare_root_help(oracle, description, self.ROOT_ADDITIONS)
 
     def test_uncovered_difference_fails_without_a_policy_transform(self) -> None:
         left = MODULE.Result(0, b'{"unexpected":null}\n', b"")

@@ -250,11 +250,20 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         &mut self,
         action: &str,
     ) -> Result<BTreeMap<String, String>, ClientError> {
-        match self.call(&Service::wan_ip_connection(), action, &BTreeMap::new()) {
-            Ok(response) => Ok(response),
+        self.wan_connection(action).map(|(_, response)| response)
+    }
+
+    /// Ask the service of the internet connection in use, and name it.
+    pub(crate) fn wan_connection(
+        &mut self,
+        action: &str,
+    ) -> Result<(Service, BTreeMap<String, String>), ClientError> {
+        let (ip, ppp) = (Service::wan_ip_connection(), Service::wan_ppp_connection());
+        match self.call(&ip, action, &BTreeMap::new()) {
+            Ok(response) => Ok((ip, response)),
             Err(error) if is_unsupported(&error) => {
-                match self.call(&Service::wan_ppp_connection(), action, &BTreeMap::new()) {
-                    Ok(response) => Ok(response),
+                match self.call(&ppp, action, &BTreeMap::new()) {
+                    Ok(response) => Ok((ppp, response)),
                     Err(fallback) => Err(ClientError::Transport(format!(
                         "WANIPConnection.{action} failed: {error}; WANPPPConnection.{action} fallback failed: {fallback}"
                     ))),
@@ -1082,7 +1091,10 @@ fn valid_calendar(day: u32, month: u32, year: u32) -> bool {
 /// Validate a router-supplied table count before it drives a reservation or a
 /// loop of indexed requests. See [`MAX_TABLE_ENTRIES`] for the bound and its
 /// justification.
-fn checked_table_count(value: Option<&String>, field: &str) -> Result<usize, ClientError> {
+pub(crate) fn checked_table_count(
+    value: Option<&String>,
+    field: &str,
+) -> Result<usize, ClientError> {
     let raw = value.ok_or_else(|| {
         ClientError::TableEnumeration(format!("tr064: {field} missing from the response"))
     })?;
@@ -1328,7 +1340,7 @@ fn wlan_service(index: usize) -> Service {
     }
 }
 
-fn absolute_path(base: &str, path: &str) -> Result<String, ClientError> {
+pub(crate) fn absolute_path(base: &str, path: &str) -> Result<String, ClientError> {
     if url::Url::parse(path).is_ok_and(|url| url.scheme() == "http" || url.scheme() == "https") {
         return Ok(path.to_owned());
     }

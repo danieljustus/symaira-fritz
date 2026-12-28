@@ -40,6 +40,30 @@ fn fixture() -> Fixture {
     .expect("valid Go CLI contract fixture")
 }
 
+/// Every command of the Go CLI and of the registered extensions.
+fn documented_commands(fixture: &Fixture) -> Vec<String> {
+    let mut paths: Vec<_> = fixture
+        .commands
+        .iter()
+        .map(|case| case.path.clone())
+        .collect();
+    for extension in [
+        include_str!("../../../tests/fixtures/firmware/contracts.json"),
+        include_str!("../../../tests/fixtures/dns/contracts.json"),
+        include_str!("../../../tests/fixtures/hosts-pin/contracts.json"),
+        include_str!("../../../tests/fixtures/ports/contracts.json"),
+    ] {
+        let extension: serde_json::Value = serde_json::from_str(extension).unwrap();
+        let extension = extension["cli_paths"].as_array().unwrap();
+        paths.extend(
+            extension
+                .iter()
+                .map(|path| path.as_str().unwrap().to_owned()),
+        );
+    }
+    paths
+}
+
 fn has_command(command: &Command, name: &str) -> bool {
     command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
 }
@@ -78,42 +102,7 @@ fn generated_fixture_covers_every_documented_command() {
     let root = cli::command();
     let mut actual = vec!["symfritz".to_owned()];
     flatten_paths(&root, "symfritz", &mut actual);
-    let mut expected: Vec<_> = fixture
-        .commands
-        .iter()
-        .map(|case| case.path.clone())
-        .collect();
-    let firmware: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/firmware/contracts.json"
-    ))
-    .unwrap();
-    expected.extend(
-        firmware["cli_paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| p.as_str().unwrap().to_owned()),
-    );
-    let dns: serde_json::Value =
-        serde_json::from_str(include_str!("../../../tests/fixtures/dns/contracts.json")).unwrap();
-    expected.extend(
-        dns["cli_paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|path| path.as_str().unwrap().to_owned()),
-    );
-    let hosts_pin: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/hosts-pin/contracts.json"
-    ))
-    .unwrap();
-    expected.extend(
-        hosts_pin["cli_paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|path| path.as_str().unwrap().to_owned()),
-    );
+    let mut expected = documented_commands(&fixture);
     actual.sort();
     expected.sort();
     assert_eq!(
@@ -270,11 +259,8 @@ fn diagnostic_and_detection_commands_are_wired_to_the_rust_tree() {
 
 #[test]
 fn documented_command_list_does_not_drift_from_fixture() {
-    let fixture_paths: std::collections::BTreeSet<_> = fixture()
-        .commands
-        .into_iter()
-        .map(|case| case.path)
-        .collect();
+    let fixture_paths: std::collections::BTreeSet<_> =
+        documented_commands(&fixture()).into_iter().collect();
     let documented_paths: std::collections::BTreeSet<_> = include_str!("../../../docs/cli.md")
         .lines()
         .filter_map(|line| {

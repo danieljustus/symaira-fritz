@@ -4,8 +4,9 @@ use symfritz_core::auth::{DigestChallenge, digest_authorization_header, parse_di
 
 use crate::safeurl::{redact_error_message, redact_raw_url, redact_url, validate_request_url};
 use crate::{
-    DiscoveryError, Service, SoapParseError, build_request, find_service_by_name,
-    parse_description, parse_fault, parse_response,
+    Action, DiscoveryError, Service, SoapParseError, build_request, capabilities::absolute_path,
+    discovery::parse_actions, discovery::parse_services, find_service_by_name, parse_fault,
+    parse_response,
 };
 
 const SOAP_RESPONSE_LIMIT: usize = 1 << 20;
@@ -191,7 +192,7 @@ pub struct Client<T, C> {
     user: String,
     password: String,
     digest: Option<CachedDigest>,
-    discovered: Option<Vec<Service>>,
+    discovered: Option<Vec<(Service, String)>>,
 }
 
 impl<T: Transport, C: CnonceSource> Client<T, C> {
@@ -273,12 +274,44 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
 
     /// Discover and cache all services advertised by `tr64desc.xml`.
     pub fn discover(&mut self) -> Result<Vec<Service>, ClientError> {
-        if let Some(services) = &self.discovered {
-            return Ok(services.clone());
+        let services = self.advertised()?.iter();
+        Ok(services.map(|(service, _)| service.clone()).collect())
+    }
+
+    /// Every service in `tr64desc.xml` with the address of its description.
+    fn advertised(&mut self) -> Result<&[(Service, String)], ClientError> {
+        if self.discovered.is_none() {
+            let response = self.public_get(format!("{}/tr64desc.xml", self.base_url))?;
+            if response.status != 200 {
+                return Err(ClientError::DiscoveryHttpStatus(response.status));
+            }
+            self.discovered = Some(parse_services(&response.body)?);
         }
+        Ok(self.discovered.as_deref().unwrap_or_default())
+    }
+
+    /// List the actions the box offers for a service. Needs no login.
+    pub fn service_actions(&mut self, service: &Service) -> Result<Vec<Action>, ClientError> {
+        let wanted = &service.service_type;
+        let path = self
+            .advertised()?
+            .iter()
+            .find(|(service, path)| service.service_type == *wanted && !path.is_empty())
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| DiscoveryError(format!("the box does not describe {wanted}")))?;
+        let response = self.public_get(absolute_path(&self.base_url, &path)?)?;
+        if response.status != 200 {
+            let status = response.status;
+            return Err(DiscoveryError(format!("discover: {path} returned HTTP {status}")).into());
+        }
+        Ok(parse_actions(&response.body)?)
+    }
+
+    /// Fetch a document the box delivers without a login.
+    fn public_get(&mut self, url: String) -> Result<Response, ClientError> {
         let request = Request {
             method: Method::Get,
-            url: format!("{}/tr64desc.xml", self.base_url),
+            url,
             headers: BTreeMap::new(),
             body: Vec::new(),
             response_limit: DISCOVERY_RESPONSE_LIMIT,
@@ -288,12 +321,7 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
             .send(request)
             .map_err(|error| ClientError::Transport(error.0))?;
         response.body.truncate(DISCOVERY_RESPONSE_LIMIT);
-        if response.status != 200 {
-            return Err(ClientError::DiscoveryHttpStatus(response.status));
-        }
-        let services = parse_description(&response.body)?;
-        self.discovered = Some(services.clone());
-        Ok(services)
+        Ok(response)
     }
 
     /// Discard the discovery cache and fetch the description again.

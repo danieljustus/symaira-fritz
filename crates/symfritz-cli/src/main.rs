@@ -30,7 +30,8 @@ use symfritz_cli::{
         AuthCommand, AuthStoreArgs, AuthSubcommand, CallArgs, CallsArgs, Cli, Command,
         CompletionCommand, ConfigCommand, DiagnoseArgs, DiagnoseSubcommand, HomeCommand,
         HomeListArgs, HomeSwitchArgs, HomeTempArgs, HostGetArgs, LogArgs, RebootArgs, ScrapeArgs,
-        StatusArgs, TrafficArgs, TrustArgs, VersionArgs, WlanGuestCommand, WlanSubcommand, WolArgs,
+        ServicesArgs, StatusArgs, TrafficArgs, TrustArgs, VersionArgs, WlanGuestCommand,
+        WlanSubcommand, WolArgs,
     },
     output, render_version, resolve_output_format,
 };
@@ -50,6 +51,7 @@ use url::Url;
 mod dns_cli;
 mod dns_evidence;
 mod firmware_cli;
+mod ports_cli;
 
 const VERSION: &str = match option_env!("SYMFRITZ_VERSION") {
     Some(version) => version,
@@ -166,9 +168,7 @@ impl HandlerError {
         Self {
             hint: match kind {
                 "unauthorized" => Some(LOGIN_HINT.to_owned()),
-                "not_found" if !service.is_empty() => {
-                    Some(format!("This FRITZ!Box may not support {service}.{action}"))
-                }
+                "not_found" if !service.is_empty() => Some(unsupported_hint(&service, &action)),
                 _ => failure.hint,
             },
             service,
@@ -177,6 +177,19 @@ impl HandlerError {
             ..failure
         }
     }
+}
+
+/// Names the next step when the box does not know an action.
+fn unsupported_hint(service: &str, action: &str) -> String {
+    // The box answers only on the service of the internet connection in use.
+    let other = match service {
+        "WANIPConnection" => " or connects over the other WAN service, wanppp",
+        "WANPPPConnection" => " or connects over the other WAN service, wanip",
+        _ => "",
+    };
+    format!(
+        "This FRITZ!Box may not support {service}.{action}{other}. List the actions: symfritz services {service}"
+    )
 }
 
 /// Names the next step when a request did not get an answer from the box.
@@ -432,7 +445,8 @@ fn execute(cli: Cli, format: OutputFormat) -> Result<(), HandlerError> {
         Some(Command::Traffic(args)) => execute_traffic(args, format),
         Some(Command::Calls(args)) => execute_calls(args, format),
         Some(Command::Log(args)) => execute_log(args, format),
-        Some(Command::Services(_)) => execute_services(format),
+        Some(Command::Ports(_)) => ports_cli::execute(format),
+        Some(Command::Services(args)) => execute_services(args, format),
         Some(Command::Call(args)) => execute_call(args, format),
         Some(Command::Detect(_)) => execute_detect(format),
         Some(Command::Config(ConfigCommand::Detect(_))) => execute_detect(format),
@@ -1201,9 +1215,12 @@ impl<'a> From<&'a LogEvent> for LogOutput<'a> {
     }
 }
 
-fn execute_services(format: OutputFormat) -> Result<(), HandlerError> {
+fn execute_services(args: ServicesArgs, format: OutputFormat) -> Result<(), HandlerError> {
     let config = symfritz_core::config::load_config().map_err(config_error)?;
     let mut client = make_tr064(&config.box_config, "")?;
+    if let Some(name) = args.service {
+        return show_actions(&mut client, &name, format);
+    }
     let services = client
         .discover()
         .map_err(|error| HandlerError::from_client("discovery failed", &error))?;
@@ -1213,6 +1230,41 @@ fn execute_services(format: OutputFormat) -> Result<(), HandlerError> {
     } else {
         for service in &services {
             println!("{:<60} {}", service.service_type, service.control_url);
+        }
+    }
+    Ok(())
+}
+
+/// Prints what `symfritz call` can do with one service.
+fn show_actions(
+    client: &mut Tr064Client<BlockingHttpTransport, RandomCnonce>,
+    name: &str,
+    format: OutputFormat,
+) -> Result<(), HandlerError> {
+    let service = find_service(client, name)?;
+    let actions = client
+        .service_actions(&service)
+        .map_err(|error| HandlerError::from_client("services failed", &error))?;
+    if format != OutputFormat::Text {
+        return print_structured(&actions, format);
+    }
+    println!("{}", service.service_type);
+    println!("Run an action with: symfritz call {name} <action> [Key=Value ...]");
+    for action in &actions {
+        println!();
+        let mut line = action.name.clone();
+        for input in &action.inputs {
+            let value = if input.allowed.is_empty() {
+                input.data_type.clone()
+            } else {
+                input.allowed.join("|")
+            };
+            line += &format!(" {}=<{value}>", input.name);
+        }
+        println!("{line}");
+        if !action.outputs.is_empty() {
+            let outputs: Vec<_> = action.outputs.iter().map(|out| out.name.as_str()).collect();
+            println!("  returns {}", outputs.join(", "));
         }
     }
     Ok(())
@@ -1250,22 +1302,27 @@ fn execute_call(args: CallArgs, format: OutputFormat) -> Result<(), HandlerError
         arguments.insert(key.to_owned(), value.to_owned());
     }
     let mut client = connect_tr064()?;
-    let service = if let Some(service) = service_by_shortcut(&args.service) {
-        service
-    } else {
-        client
-            .service_by_name(&args.service)
-            .map_err(|error| match error {
-                symfritz_tr064::ClientError::Discovery(_) => {
-                    HandlerError::config(format!("unknown service {:?}: {error}", args.service))
-                }
-                error => HandlerError::from_client("service discovery failed", &error),
-            })?
-    };
+    let service = find_service(&mut client, &args.service)?;
     let values = client
         .call(&service, &args.action, &arguments)
         .map_err(|error| HandlerError::from_client("tr064 call failed", &error))?;
     print_structured(&values, format)
+}
+
+/// Resolves the service names that `symfritz call` and `symfritz services` take.
+fn find_service(
+    client: &mut Tr064Client<BlockingHttpTransport, RandomCnonce>,
+    name: &str,
+) -> Result<Service, HandlerError> {
+    if let Some(service) = service_by_shortcut(name) {
+        return Ok(service);
+    }
+    client.service_by_name(name).map_err(|error| match error {
+        symfritz_tr064::ClientError::Discovery(_) => {
+            HandlerError::config(format!("unknown service {name:?}: {error}"))
+        }
+        error => HandlerError::from_client("service discovery failed", &error),
+    })
 }
 
 fn service_by_shortcut(name: &str) -> Option<Service> {
@@ -1419,12 +1476,12 @@ fn execute_auth(command: AuthCommand, format: OutputFormat) -> Result<(), Handle
 }
 
 fn execute_auth_trust(args: TrustArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let Some(host) = args.reset.filter(|host| !host.is_empty()) else {
-        return print_help(&[String::from("auth"), String::from("trust")]);
-    };
     let path = PinStore::default_path()
         .ok_or_else(|| HandlerError::config("cannot determine home directory"))?;
     let store = PinStore::new(path);
+    let Some(host) = args.reset.filter(|host| !host.is_empty()) else {
+        return show_pins(&store, format);
+    };
     let reset = store
         .reset(&host)
         .map_err(|error| HandlerError::operation(format!("failed to reset pin: {error}")))?;
@@ -1442,6 +1499,31 @@ fn execute_auth_trust(args: TrustArgs, format: OutputFormat) -> Result<(), Handl
         );
     } else {
         println!("No pin recorded for {host}.");
+    }
+    Ok(())
+}
+
+fn show_pins(store: &PinStore, format: OutputFormat) -> Result<(), HandlerError> {
+    if let Some(error) = store.load_error() {
+        return Err(HandlerError::operation(error.to_string()));
+    }
+    let pins = store.pins();
+    if format != OutputFormat::Text {
+        let pins: Vec<_> = pins
+            .iter()
+            .map(|(host, pin)| serde_json::json!({"host": host, "pin": pin}))
+            .collect();
+        return print_structured(&pins, format);
+    }
+    if pins.is_empty() {
+        println!(
+            "No certificates pinned yet. The first TLS connection to a box pins its certificate."
+        );
+        return Ok(());
+    }
+    println!("{:<24} PIN", "HOST");
+    for (host, pin) in &pins {
+        println!("{host:<24} {pin}");
     }
     Ok(())
 }
@@ -1992,6 +2074,14 @@ impl McpCapabilities for FritzMcpCapabilities {
         Ok(mcp_serialized(&mesh))
     }
 
+    fn port_forwards(&mut self) -> Result<serde_json::Value, String> {
+        let forwards = self
+            .tr064
+            .port_forwards()
+            .map_err(|error| format!("port_forwards: {error}"))?;
+        Ok(mcp_serialized(&forwards))
+    }
+
     fn wlan_clients(&mut self) -> Result<serde_json::Value, String> {
         // Same advertised-radio discovery as `symfritz wlan clients`: no fixed
         // three-radio cap, so radio 4 on tri-band boxes is included.
@@ -2140,6 +2230,9 @@ impl McpCapabilities for LazyFritzMcp {
     }
     fn mesh(&mut self) -> Result<serde_json::Value, String> {
         self.run(|fritz| fritz.mesh())
+    }
+    fn port_forwards(&mut self) -> Result<serde_json::Value, String> {
+        self.run(|fritz| fritz.port_forwards())
     }
     fn wlan_clients(&mut self) -> Result<serde_json::Value, String> {
         self.run(|fritz| fritz.wlan_clients())
@@ -2559,6 +2652,7 @@ mod tests {
             lazy.host_get(Some("nas"), None, None),
             lazy.diagnose("nas", &[22]),
             lazy.mesh(),
+            lazy.port_forwards(),
             lazy.wlan_clients(),
             lazy.wake_on_lan(None, Some("00:11:22:33:44:55")),
             lazy.home_list(),
@@ -2569,6 +2663,15 @@ mod tests {
             assert!(error.contains("symvault unlock"), "{error}");
             assert!(error.contains("SYMFRITZ_PASSWORD"), "{error}");
         }
+    }
+
+    #[test]
+    fn an_unknown_action_leads_to_the_list_of_actions() {
+        let hint = super::unsupported_hint("DeviceInfo", "GetTime");
+        assert!(hint.ends_with("symfritz services DeviceInfo"), "{hint}");
+        assert!(!hint.contains("WAN"), "{hint}");
+        let hint = super::unsupported_hint("WANPPPConnection", "GetInfo");
+        assert!(hint.contains("the other WAN service, wanip."), "{hint}");
     }
 
     #[test]
@@ -3641,8 +3744,26 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
 }
 
 fn execute_version(args: VersionArgs, format: OutputFormat) -> Result<(), HandlerError> {
+    if args.check && format != OutputFormat::Text {
+        let update = match check_for_update(VERSION) {
+            Ok(Some(release)) => serde_json::json!({
+                "available": true,
+                "version": release.tag_name,
+                "url": release.html_url,
+            }),
+            Ok(None) => serde_json::json!({"available": false}),
+            Err(error) => serde_json::json!({"error": error}),
+        };
+        let version = serde_json::json!({
+            "tool": TOOL,
+            "version": VERSION,
+            "schema_version": 1,
+            "update": update,
+        });
+        return print_structured(&version, format);
+    }
     print!("{}", render_version(format, VERSION));
-    if format == OutputFormat::Text && args.check {
+    if args.check {
         match check_for_update(VERSION) {
             Ok(Some(release)) => println!(
                 "Update available: {}\nDownload: {}",

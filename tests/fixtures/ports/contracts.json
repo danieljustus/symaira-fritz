@@ -1,0 +1,25 @@
+{
+  "cli_paths": [
+    "symfritz ports"
+  ],
+  "hidden_aliases": [
+    "port"
+  ],
+  "root_help_additions": {
+    "ports": "List the IPv4 port forwardings of the box"
+  },
+  "mcp_appended_tools": [
+    "port_forwards"
+  ],
+  "read_only": true,
+  "interface": "TR-064 GetPortMappingNumberOfEntries and GetGenericPortMappingEntry on WANIPConnection:1, or on WANPPPConnection:1 if the box refuses the former",
+  "entry_fields": [
+    "name",
+    "enabled",
+    "protocol",
+    "external_port",
+    "internal_ip",
+    "internal_port"
+  ],
+  "scope": "Lists forwardings, never changes them. The text table joins consecutive ports; JSON, YAML and MCP list every port. A lost connection or a rejected login is an error, never a shorter list."
+}

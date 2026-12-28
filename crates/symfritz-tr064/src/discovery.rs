@@ -1,10 +1,32 @@
-use roxmltree::Document;
+use std::collections::BTreeMap;
+
+use roxmltree::{Document, Node};
+use serde::Serialize;
 
 /// A TR-064 service endpoint advertised by `tr64desc.xml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Service {
     pub service_type: String,
     pub control_url: String,
+}
+
+/// An action of a service, as the box describes it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Action {
+    pub name: String,
+    pub inputs: Vec<Argument>,
+    pub outputs: Vec<Argument>,
+}
+
+/// An input or output of an [`Action`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Argument {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+    /// The only values in use, if the box lists them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed: Vec<String>,
 }
 
 /// Discovery XML or service-selection failure.
@@ -29,13 +51,16 @@ impl std::error::Error for DiscoveryError {}
 /// assert_eq!(services[0].control_url, "/info");
 /// ```
 pub fn parse_description(xml: &[u8]) -> Result<Vec<Service>, DiscoveryError> {
-    let input = std::str::from_utf8(xml)
-        .map_err(|error| DiscoveryError(format!("discover: parsing tr64desc.xml: {error}")))?;
-    let document = Document::parse(input)
-        .map_err(|error| DiscoveryError(format!("discover: parsing tr64desc.xml: {error}")))?;
+    let services = parse_services(xml)?;
+    Ok(services.into_iter().map(|(service, _)| service).collect())
+}
 
+/// Like [`parse_description`], but each service comes with the address of the
+/// document that describes its actions (SCPD).
+pub(crate) fn parse_services(xml: &[u8]) -> Result<Vec<(Service, String)>, DiscoveryError> {
+    let document = parse_xml(xml, "tr64desc.xml")?;
     let mut services = Vec::new();
-    for service in document.descendants().filter(|node| {
+    for service_node in document.descendants().filter(|node| {
         node.is_element()
             && node.tag_name().name() == "service"
             && node
@@ -46,15 +71,68 @@ pub fn parse_description(xml: &[u8]) -> Result<Vec<Service>, DiscoveryError> {
                 .and_then(|parent| parent.parent_element())
                 .is_some_and(|parent| parent.tag_name().name() == "device")
     }) {
-        let service_type = child_text(service, "serviceType");
-        let control_url = child_text(service, "controlURL");
-        services.push(Service {
+        let service_type = child_text(service_node, "serviceType");
+        let control_url = child_text(service_node, "controlURL");
+        let service = Service {
             service_type,
             control_url,
-        });
+        };
+        services.push((service, child_text(service_node, "SCPDURL")));
     }
-    services.sort_by(|left, right| left.service_type.cmp(&right.service_type));
+    services.sort_by(|(left, _), (right, _)| left.service_type.cmp(&right.service_type));
     Ok(services)
+}
+
+/// Parse the document that describes the actions of a service (SCPD).
+pub(crate) fn parse_actions(xml: &[u8]) -> Result<Vec<Action>, DiscoveryError> {
+    let document = parse_xml(xml, "the service description")?;
+    let types: BTreeMap<_, _> = elements(document.root(), "stateVariable")
+        .map(|variable| {
+            let allowed: Vec<_> = elements(variable, "allowedValue")
+                .filter_map(|value| value.text().map(str::to_owned))
+                .collect();
+            let data_type = child_text(variable, "dataType");
+            (child_text(variable, "name"), (data_type, allowed))
+        })
+        .collect();
+    let arguments = |action, direction| {
+        elements(action, "argument")
+            .filter(|argument| child_text(*argument, "direction") == direction)
+            .map(|argument| {
+                let (data_type, allowed) = types
+                    .get(&child_text(argument, "relatedStateVariable"))
+                    .cloned()
+                    .unwrap_or_default();
+                Argument {
+                    name: child_text(argument, "name"),
+                    data_type,
+                    allowed,
+                }
+            })
+            .collect()
+    };
+    Ok(elements(document.root(), "action")
+        .map(|action| Action {
+            name: child_text(action, "name"),
+            inputs: arguments(action, "in"),
+            outputs: arguments(action, "out"),
+        })
+        .collect())
+}
+
+fn parse_xml<'a>(xml: &'a [u8], name: &str) -> Result<Document<'a>, DiscoveryError> {
+    let failed = |error: String| DiscoveryError(format!("discover: parsing {name}: {error}"));
+    let input = std::str::from_utf8(xml).map_err(|error| failed(error.to_string()))?;
+    Document::parse(input).map_err(|error| failed(error.to_string()))
+}
+
+fn elements<'a, 'input: 'a>(
+    parent: Node<'a, 'input>,
+    name: &'static str,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    parent
+        .descendants()
+        .filter(move |node| node.has_tag_name(name))
 }
 
 /// Resolve a discovered service using the Go implementation's matching rules.
@@ -90,7 +168,7 @@ pub fn find_service_by_name(services: &[Service], name: &str) -> Result<Service,
     }
 }
 
-fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> String {
+fn child_text(node: Node<'_, '_>, name: &str) -> String {
     node.children()
         .find(|child| child.is_element() && child.tag_name().name() == name)
         .and_then(|child| child.text())

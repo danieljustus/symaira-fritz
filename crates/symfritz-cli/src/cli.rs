@@ -17,7 +17,7 @@ use clap::{
     name = "symfritz",
     bin_name = "symfritz",
     about = "Administer, analyse, and control an AVM FRITZ!Box",
-    long_about = "symfritz talks to a FRITZ!Box over its documented interfaces:\n\n  TR-064  (SOAP)  administration: status, WAN/IP, WLAN, hosts, mesh, reboot\n  AHA-HTTP        DECT smart-home actors (switches, thermostats)\n  Session login   for AHA and (later) web-UI data scraping\n\nSet up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
+    long_about = "symfritz talks to a FRITZ!Box over its documented interfaces:\n\n  TR-064  (SOAP)  administration: status, WAN/IP, WLAN, hosts, mesh, reboot\n  AHA-HTTP        DECT smart-home actors (switches, thermostats)\n  Session login   for AHA and data the box only shows in its web UI\n\nSet up once with 'symfritz config init', then run 'symfritz auth login', which\nverifies the password and stores it securely. For CI or one-off use, set the\nSYMFRITZ_PASSWORD environment variable instead.",
     disable_version_flag = true,
     disable_help_subcommand = true,
     propagate_version = false
@@ -118,6 +118,12 @@ pub enum Command {
     Mcp,
     #[command(about = "Show the mesh topology (nodes, repeaters, links)")]
     Mesh(FormatArgs),
+    #[command(
+        alias = "port",
+        about = "List the IPv4 port forwardings of the box",
+        long_about = "List the ports the box forwards from the internet to a device in the home\nnetwork. The table joins consecutive ports of a device to a range; JSON and\nYAML list every port.\n\nRead-only: the box lets a device add forwardings only for itself."
+    )]
+    Ports(FormatArgs),
     #[command(about = "Reboot the FRITZ!Box")]
     Reboot(RebootArgs),
     #[command(
@@ -126,7 +132,7 @@ pub enum Command {
     )]
     Scrape(ScrapeArgs),
     #[command(about = "Discover TR-064 services advertised by the box (tr64desc.xml)")]
-    Services(FormatArgs),
+    Services(ServicesArgs),
     #[command(
         about = "Show a box overview (model, firmware, connection, external IP, CPU temperature)"
     )]
@@ -208,9 +214,15 @@ pub struct TrustArgs {
 
 #[derive(Debug, Args)]
 pub struct CallArgs {
-    #[arg(value_name = "service")]
+    #[arg(
+        value_name = "service",
+        help = "Shortcut or name of a service; 'symfritz services' lists them"
+    )]
     pub service: String,
-    #[arg(value_name = "action")]
+    #[arg(
+        value_name = "action",
+        help = "Action of the service; 'symfritz services <service>' lists them"
+    )]
     pub action: String,
     // Plain positional list so global flags (--json, --output) are still
     // recognized after Key=Value pairs; values must not start with '-'.
@@ -281,6 +293,15 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct FormatArgs {}
+
+#[derive(Debug, Args)]
+pub struct ServicesArgs {
+    #[arg(
+        value_name = "service",
+        help = "Show the actions of this service and their arguments for 'symfritz call'"
+    )]
+    pub service: Option<String>,
+}
 
 #[derive(Debug, Args)]
 #[command(

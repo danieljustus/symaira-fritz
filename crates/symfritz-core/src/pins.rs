@@ -110,6 +110,13 @@ impl PinStore {
         state.pins.get(host).cloned()
     }
 
+    /// Every recorded pin by host.
+    #[must_use]
+    pub fn pins(&self) -> BTreeMap<String, String> {
+        let state = self.state.lock().expect("pin store mutex poisoned");
+        state.pins.clone()
+    }
+
     /// Go naming-compatible accessor.
     #[must_use]
     pub fn get_pin(&self, host: &str) -> Option<String> {
