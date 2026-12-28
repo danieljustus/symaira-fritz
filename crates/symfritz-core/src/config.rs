@@ -158,7 +158,25 @@ impl fmt::Display for ConfigError {
                 write!(formatter, "failed to access {}: {source}", path.display())
             }
             Self::Toml { path, source } => {
-                write!(formatter, "failed to parse {}: {source}", path.display())
+                // The parser also quotes the faulty line and value, and either
+                // may be the password.
+                let text = source.to_string();
+                let position = text
+                    .lines()
+                    .next()
+                    .filter(|line| line.starts_with("TOML parse error at "))
+                    .unwrap_or("TOML parse error");
+                let reason = match source.message().split_once(", expected ") {
+                    Some((found, expected)) if found.starts_with("invalid ") => {
+                        format!("expected {expected}")
+                    }
+                    _ => source.message().to_owned(),
+                };
+                write!(
+                    formatter,
+                    "failed to parse {}: {position}: {reason}",
+                    path.display()
+                )
             }
             Self::InvalidEnvBool { key, value } => {
                 write!(formatter, "cannot parse {value:?} as bool for env {key}")

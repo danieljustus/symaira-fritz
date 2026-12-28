@@ -111,6 +111,30 @@ fn configuration_errors_preserve_path_and_underlying_cause() {
 }
 
 #[test]
+fn a_parse_error_names_the_position_and_never_quotes_the_password() {
+    let root = TestDir::new();
+    let path = default_config_path(&root.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for (password, reason) in [
+        (
+            "anker1234",
+            "string values must be quoted, expected literal string",
+        ),
+        ("12345678", "expected a string"),
+    ] {
+        fs::write(&path, format!("[box]\npassword = {password}\n")).unwrap();
+        let error = load_config_with(&root.0, &root.0, |_| None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "failed to parse {}: TOML parse error at line 2, column 12: {reason}",
+                path.display()
+            )
+        );
+    }
+}
+
+#[test]
 fn invalid_environment_values_report_the_exact_key_and_value() {
     let root = TestDir::new();
     for key in [
