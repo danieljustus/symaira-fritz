@@ -789,6 +789,33 @@
           "--locked"
         ]
       }
+    },
+    {
+      "id": "CAP-DIAGNOSE-DEFAULT-PORTS",
+      "scope": {
+        "kind": "diagnose-default-port-verdict",
+        "cases": [
+          "diagnose-default-ports"
+        ]
+      },
+      "surface": "diagnose without --port in CLI and MCP",
+      "reason": "Rust reports closed default ports as warnings and fails a host only if it answers on none of them; Go failed every device that does not offer SSH, VNC and Paperless. Ports requested with --port must still be open.",
+      "rationale": "Rust reports closed default ports as warnings and fails a host only if it answers on none of them; Go failed every device that does not offer SSH, VNC and Paperless. Ports requested with --port must still be open.",
+      "test": "crates/symfritz-tr064/tests/capability_error_surfaces.rs::closed_default_ports_do_not_make_a_healthy_device_a_problem",
+      "rust_assertion": {
+        "path": "crates/symfritz-tr064/tests/capability_error_surfaces.rs",
+        "test": "closed_default_ports_do_not_make_a_healthy_device_a_problem",
+        "command": [
+          "cargo",
+          "test",
+          "-p",
+          "symfritz-tr064",
+          "--test",
+          "capability_error_surfaces",
+          "closed_default_ports_do_not_make_a_healthy_device_a_problem",
+          "--locked"
+        ]
+      }
     }
   ]
 }

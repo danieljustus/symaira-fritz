@@ -340,10 +340,11 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
 
     /// Look up one host through the Hosts service's MAC index.
     pub fn host_by_mac(&mut self, mac: &str) -> Result<Host, ClientError> {
-        let args = BTreeMap::from([(String::from("NewMACAddress"), mac.to_ascii_uppercase())]);
+        let mac = box_mac(mac);
+        let args = BTreeMap::from([(String::from("NewMACAddress"), mac.clone())]);
         let mut host =
             Host::from_entry(&self.call(&Service::hosts(), "GetSpecificHostEntry", &args)?);
-        host.mac = mac.to_ascii_uppercase();
+        host.mac = mac;
         Ok(host)
     }
 
@@ -391,7 +392,7 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
 
     /// Send a Wake-on-LAN magic-packet request through the box.
     pub fn wake_on_lan(&mut self, mac: &str) -> Result<(), ClientError> {
-        let args = BTreeMap::from([(String::from("NewMACAddress"), mac.to_ascii_uppercase())]);
+        let args = BTreeMap::from([(String::from("NewMACAddress"), box_mac(mac))]);
         self.call(&Service::hosts(), "X_AVM-DE_WakeOnLANByMACAddress", &args)
             .map(|_| ())
     }
@@ -1343,8 +1344,18 @@ fn looks_like_ip(value: &str) -> bool {
     value.parse::<IpAddr>().is_ok()
 }
 
+/// The box only knows MAC addresses in the notation `AA:BB:CC:DD:EE:FF`.
+fn box_mac(mac: &str) -> String {
+    mac.to_ascii_uppercase().replace('-', ":")
+}
+
 fn looks_like_mac(value: &str) -> bool {
-    value.matches(':').count() == 5 || value.matches('-').count() == 5
+    let mac = box_mac(value);
+    // A device name such as "Galaxy-S21-Ultra-5G-von-Anna" has six parts too.
+    mac.split(':').count() == 6
+        && mac
+            .split(':')
+            .all(|part| part.len() == 2 && part.bytes().all(|digit| digit.is_ascii_hexdigit()))
 }
 
 impl Service {
@@ -1559,19 +1570,19 @@ pub fn default_probes() -> Vec<PortProbe> {
             port: 22,
             label: String::from("SSH"),
             probe_type: String::from("ssh"),
-            optional: false,
+            optional: true,
         },
         PortProbe {
             port: 5900,
             label: String::from("VNC/Screen Sharing"),
             probe_type: String::from("tcp"),
-            optional: false,
+            optional: true,
         },
         PortProbe {
             port: 8001,
             label: String::from("Paperless"),
             probe_type: String::from("tcp"),
-            optional: false,
+            optional: true,
         },
     ]
 }
@@ -1581,7 +1592,8 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
     /// in input order regardless of probe completion order.
     pub fn diagnose(&mut self, reference: &str, options: DiagnoseOptions) -> Diagnosis {
         let mut options = options;
-        if options.ports.is_empty() {
+        let default_ports = options.ports.is_empty();
+        if default_ports {
             options.ports = default_probes();
         }
         let timeout = if options.dial_timeout_ms == 0 {
@@ -1674,8 +1686,19 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
             diagnosis.finalize();
             return diagnosis;
         }
+        let mut answered = false;
         for result in probe_ports(&diagnosis.target, &options.ports, timeout) {
+            answered |= result.answered;
             diagnosis.add(&result.name, result.status, &result.detail);
+        }
+        // Few devices offer all default services. What counts is that the host
+        // answers at all, even if only to refuse a connection.
+        if default_ports && !answered {
+            diagnosis.add(
+                "Host answers",
+                CheckStatus::Fail,
+                "no reply on any default port; the host may be off or block them",
+            );
         }
         diagnosis.finalize();
         diagnosis
@@ -1702,6 +1725,8 @@ struct ProbeResult {
     name: String,
     status: CheckStatus,
     detail: String,
+    /// The host accepted or refused the connection instead of staying silent.
+    answered: bool,
 }
 
 fn probe_ports(target: &str, probes: &[PortProbe], timeout: Duration) -> Vec<ProbeResult> {
@@ -1718,6 +1743,7 @@ fn probe_ports(target: &str, probes: &[PortProbe], timeout: Duration) -> Vec<Pro
                         name: String::new(),
                         status: CheckStatus::Fail,
                         detail: String::from("probe worker failed"),
+                        answered: false,
                     })
                 })
                 .collect()
@@ -1744,61 +1770,56 @@ fn probe_port(target: &str, probe: &PortProbe, timeout: Duration) -> ProbeResult
     } else {
         CheckStatus::Fail
     };
-    if probe_type == "ssh" {
-        if dial_ssh(target, probe.port, timeout) {
-            ProbeResult {
-                name,
-                status: CheckStatus::Ok,
-                detail: String::from("ssh handshake ok"),
-            }
-        } else {
-            ProbeResult {
-                name,
-                status: failure,
-                detail: String::from("closed or no ssh banner"),
-            }
-        }
-    } else if dial_tcp(target, probe.port, timeout) {
-        ProbeResult {
-            name,
-            status: CheckStatus::Ok,
-            detail: String::from("open"),
-        }
+    let connection = connect_tcp(target, probe.port, timeout);
+    let answered = match &connection {
+        Ok(_) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+    };
+    let (open, success, problem) = if probe_type == "ssh" {
+        (
+            connection.is_ok_and(|stream| has_ssh_banner(stream, timeout)),
+            "ssh handshake ok",
+            "closed or no ssh banner",
+        )
     } else {
-        ProbeResult {
-            name,
-            status: failure,
-            detail: String::from("closed or filtered"),
-        }
+        (connection.is_ok(), "open", "closed or filtered")
+    };
+    let (status, detail) = if open {
+        (CheckStatus::Ok, success)
+    } else {
+        (failure, problem)
+    };
+    ProbeResult {
+        name,
+        status,
+        detail: detail.to_owned(),
+        answered,
     }
+}
+
+fn connect_tcp(target: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let ip: IpAddr = target.parse().map_err(std::io::Error::other)?;
+    TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
+}
+
+fn has_ssh_banner(mut stream: TcpStream, timeout: Duration) -> bool {
+    let mut buffer = [0_u8; 255];
+    stream.set_read_timeout(Some(timeout)).is_ok()
+        && stream
+            .read(&mut buffer)
+            .is_ok_and(|size| buffer[..size].starts_with(b"SSH-"))
 }
 
 /// Test a TCP port with a bounded connect timeout.
 #[must_use]
 pub fn dial_tcp(target: &str, port: u16, timeout: Duration) -> bool {
-    let Ok(ip) = target.parse::<IpAddr>() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+    connect_tcp(target, port, timeout).is_ok()
 }
 
 /// Test a TCP port and require an SSH protocol banner.
 #[must_use]
 pub fn dial_ssh(target: &str, port: u16, timeout: Duration) -> bool {
-    let Ok(ip) = target.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout) else {
-        return false;
-    };
-    if stream.set_read_timeout(Some(timeout)).is_err() {
-        return false;
-    }
-    let mut buffer = [0_u8; 255];
-    let Ok(size) = stream.read(&mut buffer) else {
-        return false;
-    };
-    buffer[..size].starts_with(b"SSH-")
+    connect_tcp(target, port, timeout).is_ok_and(|stream| has_ssh_banner(stream, timeout))
 }
 
 #[cfg(test)]

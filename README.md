@@ -221,16 +221,22 @@ firmware regression. DNS-filter state is explicitly unknown.
 
 ```bash
 symfritz diagnose macmini
-# Diagnose macmini  →  192.168.188.65
+# Diagnose macmini
 #   ✓ FRITZ!Box knows host       macmini
 #   ✓ Host active
 #   ✓ IP address                 192.168.188.65
 #   ✓ Link medium                LAN
 #   ✓ DNS resolves               192.168.188.65
-#   ✓ TCP 22 (SSH)               open
-#   ✗ TCP 5900 (VNC/Screen Sharing)  closed or filtered
+#   ✓ SSH 22 (SSH)               ssh handshake ok
+#   ! TCP 5900 (VNC/Screen Sharing) closed or filtered
 #   ✓ TCP 8001 (Paperless)       open
+#
+# Result: reachable (no failed checks)
 ```
+
+A closed default port is only a warning (`!`), because few devices offer all
+three services. The check fails if the host answers on none of them. Ports that
+you name with `--port` must be open.
 
 ### Raw TR-064 service names
 

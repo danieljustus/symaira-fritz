@@ -205,7 +205,8 @@ fn host_ip_mac_and_wake_on_lan_calls_preserve_typed_results_and_wire_arguments()
     let mac_host = client.resolve_host("aa:bb:cc:dd:ee:02").unwrap();
     assert_eq!(mac_host.mac, "AA:BB:CC:DD:EE:02");
     assert_eq!(mac_host.link(), "Other");
-    client.wake_on_lan("aa:bb:cc:dd:ee:ff").unwrap();
+    // Windows and many labels separate the parts with dashes.
+    client.wake_on_lan("aa-bb-cc-dd-ee-ff").unwrap();
 
     let transport = client.into_transport();
     assert_eq!(transport.requests.len(), 3);
@@ -239,6 +240,13 @@ fn name_lookup_rejects_no_match_and_ambiguous_rows() {
     let mut absent = client(list("<root><Item><HostName>alpha</HostName></Item></root>"));
     let error = absent.host_by_name("missing").unwrap_err().to_string();
     assert!(error.contains("no host named \"missing\""));
+
+    // Six parts separated by dashes, but no MAC address.
+    let name = "Galaxy-S21-Ultra-5G-von-Anna";
+    let mut phone = client(list(
+        "<root><Item><HostName>Galaxy-S21-Ultra-5G-von-Anna</HostName></Item></root>",
+    ));
+    assert_eq!(phone.resolve_host(name).unwrap().name, name);
 
     let mut duplicate = client(list(
         "<root><Item><HostName>alpha</HostName></Item><Item><HostName>ALPHA</HostName></Item></root>",
@@ -366,4 +374,45 @@ fn ip_gateway_and_empty_mesh_resolution_helpers_cover_invalid_and_ipv6_inputs() 
         Service::device_info().control_url,
         "/upnp/control/deviceinfo"
     );
+}
+
+#[test]
+fn closed_default_ports_do_not_make_a_healthy_device_a_problem() {
+    let host = |ip| {
+        soap(
+            "X_AVM-DE_GetSpecificHostEntryByIP",
+            &[
+                ("NewHostName", "tv"),
+                ("NewIPAddress", ip),
+                ("NewActive", "1"),
+                ("NewInterfaceType", "802.11"),
+            ],
+        )
+    };
+    let options = |ports| DiagnoseOptions {
+        ports,
+        dial_timeout_ms: 200,
+    };
+    // This machine answers on loopback, whether or not a port is open.
+    let diagnosis = client([host("127.0.0.1")]).diagnose("127.0.0.1", options(vec![]));
+    assert!(diagnosis.ok, "{:?}", diagnosis.checks);
+
+    // TCP cannot use a multicast address: the system refuses it without a network.
+    let diagnosis = client([host("224.0.0.1")]).diagnose("224.0.0.1", options(vec![]));
+    assert!(!diagnosis.ok, "{:?}", diagnosis.checks);
+
+    // A port that the user asked for must be open.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let requested = PortProbe {
+        port: closed,
+        label: "custom".to_owned(),
+        probe_type: "tcp".to_owned(),
+        optional: false,
+    };
+    let diagnosis = client([host("127.0.0.1")]).diagnose("127.0.0.1", options(vec![requested]));
+    assert!(!diagnosis.ok, "{:?}", diagnosis.checks);
 }

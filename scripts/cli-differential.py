@@ -572,6 +572,8 @@ def _parse_usage(path: str, lines: list[str]) -> tuple[tuple[str, ...], ...]:
             if token_name in {"[flags]", "[options]"} or (has_subcommands and token_name in {"[command]", "[commands]", "<command>", "<commands>"}):
                 continue
             token = token.replace("[Key=Value ...]", "[Key=Value]...")
+            # The oracle names this one argument in German.
+            token = token.replace("<nummer>", "<number>")
             token = re.sub(r"\[([^]]+)\]\.\.\.", r"[\1]...", token)
             if token.endswith("...") and token.startswith("["):
                 token = token[:-3] + "..."
@@ -676,7 +678,9 @@ def _canonical_flag(flag: FlagContract, command_name: str) -> FlagContract:
         description = f"help for {command_name}"
     if name == "json":
         description = "Output as JSON"
-    return FlagContract(flag.name, flag.short, flag.takes_value, flag.repeatable, flag.default, description)
+    # Cobra shows a repeatable flag by its type, clap only by its description.
+    repeatable = flag.repeatable or "(repeatable" in description
+    return FlagContract(flag.name, flag.short, flag.takes_value, repeatable, flag.default, description)
 
 
 def _effective_flags(contract: HelpContract, root: HelpContract, command_name: str, inherited: dict[str, FlagContract] | None = None) -> dict[str, FlagContract]:
@@ -742,6 +746,7 @@ _DIRECT_CASE_BINDINGS: dict[str, frozenset[str]] = {
     "CLI-DNS-EXTENSION": frozenset({"dns-help-extension"}),
     "CLI-HOSTS-PIN-EXTENSION": frozenset({"hosts-pin-help-extension"}),
     "CLI-FIRST-RUN-LOGIN": frozenset({"first-run-root-help"}),
+    "CAP-DIAGNOSE-DEFAULT-PORTS": frozenset({"diagnose-default-ports"}),
     "CLI-USAGE-LINE": frozenset({
         "call-missing-service-and-action",
         "call-missing-action",
@@ -1796,6 +1801,21 @@ def assert_shared_request_bodies(
                 raise AssertionError(f"{label}: shared request body mismatch for {request} at occurrence {index}")
 
 
+def _without_foreign_ports(label: str, result: Result) -> Result:
+    """Ignore the state of ports that the fixture does not own.
+
+    Only port 49000 belongs to the fake box. Other software on this machine may
+    open or close the remaining ports between the Go and the Rust run.
+    """
+    report = json.loads(result.stdout)
+    for check in report["checks"]:
+        if check["name"].startswith("TCP ") and not check["name"].startswith("TCP 49000 "):
+            state = (check.pop("status"), check.pop("detail"))
+            if state not in {("ok", "open"), ("warn", "closed or filtered")}:
+                raise AssertionError(f"{label}: unexpected port check {check['name']}: {state!r}")
+    return Result(result.code, json.dumps(report).encode(), result.stderr)
+
+
 def run_pair(
     server: StrictFakeBox,
     label: str,
@@ -1808,6 +1828,7 @@ def run_pair(
     extra: dict[str, str] | None = None,
     unordered_requests: bool = False,
     policy: dict[str, Any] | None = None,
+    normalize: Callable[[str, Result], Result] | None = None,
 ) -> None:
     override = _trace_override(policy, label)
     if override is not None:
@@ -1832,6 +1853,8 @@ def run_pair(
     else:
         assert expected_go is not None and expected_rust is not None
         assert_shared_request_bodies(label, go_requests, rust_requests, expected_go, expected_rust)
+    if normalize is not None:
+        left, right = normalize(label, left), normalize(label, right)
     if kind == "json": assert_json(label, left, right, policy)
     elif kind == "yaml": assert_yaml(label, left, right, policy)
     else: assert_bytes(label, left, right)
@@ -1945,6 +1968,34 @@ def _without_usage_line(case: str, result: Result, policy: dict[str, Any]) -> Re
         raise AssertionError(f"{case}: expected exactly one usage line: {result.stderr!r}")
     _mark_policy_case(policy, "CLI-USAGE-LINE", case, case)
     return Result(result.code, result.stdout, message)
+
+
+def run_diagnose_default_ports_target(
+    server: StrictFakeBox,
+    go: str,
+    rust: str,
+    policy: dict[str, Any],
+) -> None:
+    """Closed default ports fail a host in Go; Rust reports them as warnings."""
+    label = "diagnose-default-ports"
+    _require_target_case(policy, "CAP-DIAGNOSE-DEFAULT-PORTS", label, label)
+    reports = []
+    for binary in (go, rust):
+        server.reset()
+        result = run(binary, ["diagnose", PRIVATE_IP, "--json"], fake=True)
+        assert_server(server, f"{label} {binary}")
+        # Go appends a second document with the error to a failed report.
+        report, _ = json.JSONDecoder().raw_decode(result.stdout.decode())
+        reports.append((result.code, report))
+    (go_code, expected), (rust_code, actual) = reports
+    for check in expected["checks"]:
+        if check["name"].startswith(("SSH ", "TCP ")) and check["status"] == "fail":
+            check["status"] = "warn"
+    expected["ok"] = True
+    if go_code not in {0, 1} or rust_code != 0 or actual != expected:
+        raise AssertionError(f"{label}: Go={go_code} {expected!r} Rust={rust_code} {actual!r}")
+    _mark_policy_case(policy, "CAP-DIAGNOSE-DEFAULT-PORTS", label, label)
+    print(f"PASS {label}")
 
 
 def config_setup(home: Path, content: str) -> None:
@@ -2217,8 +2268,8 @@ def run_suite(go: str, rust: str, root: Path) -> None:
                 try:
                     run_pair(discovery, "detect-success", go, rust, ["detect", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
                     run_pair(discovery, "config-detect-success", go, rust, ["config", "detect", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
-                    run_pair(discovery, "diagnose-router-json", go, rust, ["diagnose", "router", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
-                    run_pair(discovery, "diagnose-router-output-json", go, rust, ["diagnose", "router", "--output", "json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP})
+                    run_pair(discovery, "diagnose-router-json", go, rust, ["diagnose", "router", "--json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP}, normalize=_without_foreign_ports)
+                    run_pair(discovery, "diagnose-router-output-json", go, rust, ["diagnose", "router", "--output", "json"], kind="json", extra={"SYMFRITZ_HOST": PRIVATE_IP}, normalize=_without_foreign_ports)
                 finally:
                     discovery.shutdown()
                     discovery_thread.join(timeout=2)
@@ -2281,6 +2332,7 @@ def run_suite(go: str, rust: str, root: Path) -> None:
         run_pair(server, "services-discovery", go, rust, ["services", "--json"], kind="json", expected=[("GET", "/tr64desc.xml", "")])
         run_pair(server, "diagnose-private-port", go, rust, ["diagnose", PRIVATE_IP, "--port", str(PORT), "--json"], kind="json", expected=[("POST", "/upnp/control/hosts", "X_AVM-DE_GetSpecificHostEntryByIP")])
         run_pair(server, "diagnose-output-after-target", go, rust, ["diagnose", PRIVATE_IP, "--port", str(PORT), "--output", "json"], kind="json", expected=[("POST", "/upnp/control/hosts", "X_AVM-DE_GetSpecificHostEntryByIP")])
+        run_diagnose_default_ports_target(server, go, rust, policy)
         run_pair(server, "status-json", go, rust, ["status", "--output", "json"], kind="json")
         run_pair(server, "hosts-list", go, rust, ["hosts", "list", "--json"], kind="json")
         run_pair(server, "hosts-active", go, rust, ["hosts", "active", "--json"], kind="json")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import os
 import shutil
 import socket
@@ -235,6 +236,27 @@ class CliDifferentialTests(unittest.TestCase):
                 MODULE.Result(3, payload, b""),
                 policy=self.policy,
             )
+
+    def test_router_diagnosis_ignores_only_ports_outside_the_fixture(self) -> None:
+        def normalized(port: int, status: str, detail: str) -> object:
+            check = {"name": f"TCP {port} (web UI HTTP)", "status": status, "detail": detail}
+            stdout = json.dumps({"checks": [check]}).encode()
+            return MODULE._without_foreign_ports("router", MODULE.Result(0, stdout, b""))
+
+        opened, closed = ("ok", "open"), ("warn", "closed or filtered")
+        self.assertEqual(normalized(80, *opened), normalized(80, *closed))
+        self.assertNotEqual(normalized(49000, *opened), normalized(49000, *closed))
+        with self.assertRaisesRegex(AssertionError, "unexpected port check"):
+            normalized(80, "fail", "closed or filtered")
+
+    def test_a_flag_is_repeatable_by_type_or_by_description(self) -> None:
+        def port(flag: str) -> MODULE.FlagContract:
+            contract = MODULE.parse_help("diagnose", f"Usage: x\n\nFlags:\n      {flag}\n")
+            return MODULE._canonical_flag(contract.flags["--port"], "diagnose")
+
+        go = port("--port ints   TCP port to probe (repeatable; replaces the default)")
+        self.assertEqual(port("--port <port>  TCP port to probe (repeatable; replaces the default)"), go)
+        self.assertNotEqual(port("--port <port>  TCP port to probe"), go)
 
     def test_usage_line_policy_accepts_exactly_one_added_line(self) -> None:
         def strip(case: str, stderr: bytes) -> object:

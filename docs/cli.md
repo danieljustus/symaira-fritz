@@ -713,7 +713,8 @@ end-to-end from this machine: is it known, active, on LAN or WLAN, does its name
 resolve via DNS, and are the relevant TCP ports reachable.
 
 Default ports probed: 22 (SSH), 5900 (VNC/Screen Sharing), 8001 (Paperless).
-Override with --port (repeatable).
+Override with --port (repeatable). A closed default port is only a warning; a
+port named with --port must be open.
 
 ```
 symfritz diagnose <host> [flags]
