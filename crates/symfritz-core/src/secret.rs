@@ -16,7 +16,8 @@
 //! and never in command-line arguments to prevent leakage in process tables (`ps aux`).
 
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -324,6 +325,13 @@ enum CommandError {
 /// vault prompt still fails cleanly.
 const DEFAULT_SECRET_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most output that is accepted from one command.
+const CAPTURE_LIMIT: usize = 1024 * 1024;
+
+/// The most input that one command gets. This much always fits into the pipe,
+/// so writing it never waits for the command.
+const INPUT_LIMIT: usize = 4096;
+
 /// Environment override for the secret command budget, in seconds.
 pub const SECRET_TIMEOUT_ENV: &str = "SYMFRITZ_SECRET_TIMEOUT";
 
@@ -350,12 +358,47 @@ fn terminate_descendants(pid: u32) {
 #[cfg(not(unix))]
 fn terminate_descendants(_pid: u32) {}
 
+/// Creates a socket for the output of a command and the end that the command
+/// writes to. Unlike a pipe, the socket can be read without blocking.
+fn capture() -> std::io::Result<(UnixStream, Stdio)> {
+    let (socket, command_end) = UnixStream::pair()?;
+    socket.set_nonblocking(true)?;
+    Ok((socket, OwnedFd::from(command_end).into()))
+}
+
+/// Reads what is waiting in the socket. Too much output is an error, because a
+/// password that was cut short would look like a complete one.
+fn drain(socket: &mut UnixStream, output: &mut Vec<u8>) -> Result<(), CommandError> {
+    let mut chunk = [0; 8192];
+    loop {
+        match socket.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(length) => output.extend_from_slice(&chunk[..length]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(CommandError::Io(error.to_string())),
+        }
+        if output.len() > CAPTURE_LIMIT {
+            return Err(CommandError::Io("too much output".to_owned()));
+        }
+    }
+}
+
+/// Runs a command and captures its output. Background processes that it leaves
+/// behind may keep the output open, so the end of the command counts, not the
+/// end of the output.
 fn run_command(
     program: &str,
     args: &[String],
     stdin_payload: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CommandOutput, CommandError> {
+    if stdin_payload.is_some_and(|payload| payload.len() > INPUT_LIMIT) {
+        return Err(CommandError::Io("too much input".to_owned()));
+    }
+    let failed = |error: std::io::Error| CommandError::Io(error.to_string());
+    let (mut stdout_socket, stdout_end) = capture().map_err(failed)?;
+    let (mut stderr_socket, stderr_end) = capture().map_err(failed)?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(if stdin_payload.is_some() {
@@ -363,91 +406,44 @@ fn run_command(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout_end)
+        .stderr(stderr_end)
         .spawn()
         .map_err(|error| CommandError::Spawn(error.to_string()))?;
 
-    if let Some(payload) = stdin_payload
-        && let Some(mut stdin) = child.stdin.take()
-        && let Err(error) = stdin.write_all(payload)
-    {
+    let started = Instant::now();
+    if let (Some(payload), Some(mut stdin)) = (stdin_payload, child.stdin.take()) {
+        // If the command does not want its input, its exit status counts.
+        let _ = stdin.write_all(payload);
+    }
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    loop {
+        // Once the command has ended, all of its output is in the sockets.
+        let ended = child
+            .try_wait()
+            .map_err(|error| CommandError::Wait(error.to_string()));
+        let drained = drain(&mut stdout_socket, &mut stdout)
+            .and_then(|()| drain(&mut stderr_socket, &mut stderr));
+        let failure = match (ended, drained) {
+            (Ok(Some(status)), Ok(())) => {
+                return Ok(CommandOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            (Err(error), _) | (_, Err(error)) => error,
+            (Ok(None), Ok(())) if started.elapsed() >= timeout => CommandError::Timeout,
+            (Ok(None), Ok(())) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        terminate_descendants(child.id());
         let _ = child.kill();
         let _ = child.wait();
-        return Err(CommandError::Io(error.to_string()));
+        return Err(failure);
     }
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CommandError::Io("missing stdout pipe".to_owned()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| CommandError::Io("missing stderr pipe".to_owned()))?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.take(1024 * 1024).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.take(1024 * 1024).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-
-    let started = Instant::now();
-    let (status, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status, false),
-            Ok(None) if started.elapsed() >= timeout => {
-                terminate_descendants(child.id());
-                let _ = child.kill();
-                let status = child
-                    .wait()
-                    .map_err(|error| CommandError::Wait(error.to_string()))?;
-                break (status, true);
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                terminate_descendants(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(CommandError::Wait(error.to_string()));
-            }
-        }
-    };
-    if timed_out {
-        // Do not wait on a descendant that inherited stdout/stderr. The
-        // process itself is killed above and the reader threads are bounded by
-        // the one-megabyte capture limit.
-        return Err(CommandError::Timeout);
-    }
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| CommandError::Io("stdout reader panicked".to_owned()))?
-        .map_err(|error| CommandError::Io(error.to_string()))?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| CommandError::Io("stderr reader panicked".to_owned()))?
-        .map_err(|error| CommandError::Io(error.to_string()))?;
-
-    if started.elapsed() >= timeout && status.success() {
-        // A process that exits exactly at the deadline is still successful.
-        return Ok(CommandOutput {
-            status,
-            stdout,
-            stderr,
-        });
-    }
-    if started.elapsed() >= timeout {
-        return Err(CommandError::Timeout);
-    }
-    Ok(CommandOutput {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 /// Reads password from `symvault get <ref> --print`.
@@ -741,6 +737,99 @@ mod tests {
             std::time::Duration::from_millis(50),
         );
         assert!(matches!(result, Err(super::CommandError::Timeout)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_does_not_hold_up_a_finished_command() {
+        let started = std::time::Instant::now();
+        let Ok(output) = super::run_command(
+            "/bin/sh",
+            &["-c".to_owned(), "printf secret; sleep 8 &".to_owned()],
+            None,
+            std::time::Duration::from_secs(20),
+        ) else {
+            panic!("the command itself succeeds");
+        };
+        assert_eq!(output.stdout, b"secret");
+        assert!(output.status.success());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_complete_and_does_not_wait_for_a_chatty_background_process() {
+        let started = std::time::Instant::now();
+        for size in [6, 100_000] {
+            let script = format!(
+                "head -c {size} /dev/zero; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.4; echo x; done &"
+            );
+            let Ok(output) = super::run_command(
+                "/bin/sh",
+                &["-c".to_owned(), script],
+                None,
+                std::time::Duration::from_secs(20),
+            ) else {
+                panic!("the command itself succeeds");
+            };
+            let own = output.stdout.iter().take_while(|byte| **byte == 0).count();
+            assert_eq!(own, size);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_input_never_waits_for_the_command() {
+        // This command writes more than its output can hold before it reads.
+        let run = |size: usize| {
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                done.send(super::run_command(
+                    "/bin/sh",
+                    &[
+                        "-c".to_owned(),
+                        "head -c 300000 /dev/zero; wc -c".to_owned(),
+                    ],
+                    Some(&vec![b'x'; size]),
+                    std::time::Duration::from_secs(20),
+                ))
+            });
+            result
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("the command and its input block each other")
+        };
+        let Ok(output) = run(4096) else {
+            panic!("a long password still fits");
+        };
+        let read = String::from_utf8_lossy(&output.stdout[300_000..]);
+        assert_eq!(read.trim(), "4096");
+        for size in [300_000, 4097] {
+            let refused = matches!(run(size), Err(super::CommandError::Io(error)) if error == "too much input");
+            assert!(refused, "{size} bytes");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_beyond_the_limit_fails_instead_of_being_cut_short() {
+        let run = |size: usize, stream: u8| {
+            super::run_command(
+                "/bin/sh",
+                &[
+                    "-c".to_owned(),
+                    format!("head -c {size} /dev/zero >&{stream}"),
+                ],
+                None,
+                std::time::Duration::from_secs(20),
+            )
+        };
+        let limit = super::CAPTURE_LIMIT;
+        assert!(run(limit, 1).is_ok_and(|output| output.stdout.len() == limit));
+        for stream in [1, 2] {
+            let refused = matches!(run(limit + 1, stream), Err(super::CommandError::Io(error)) if error == "too much output");
+            assert!(refused, "stream {stream}");
+        }
     }
 
     #[cfg(unix)]
