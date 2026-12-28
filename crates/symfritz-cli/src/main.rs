@@ -1839,7 +1839,11 @@ impl TerminalEchoGuard {
         if !saved.status.success() {
             return Err(HandlerError::operation("cannot read terminal settings"));
         }
-        let saved = String::from_utf8_lossy(&saved.stdout).trim().to_owned();
+        // From here on every way out restores the settings, also if the next
+        // command is interrupted after it has switched the echo off.
+        let guard = Self {
+            saved: String::from_utf8_lossy(&saved.stdout).trim().to_owned(),
+        };
         let disabled = ProcessCommand::new("stty")
             .arg("-echo")
             .stdin(Stdio::inherit())
@@ -1850,7 +1854,7 @@ impl TerminalEchoGuard {
         if !disabled.success() {
             return Err(HandlerError::operation("cannot disable password echo"));
         }
-        Ok(Self { saved })
+        Ok(guard)
     }
 }
 
@@ -1877,16 +1881,21 @@ fn typed_text(line: &str, password: bool) -> &str {
 
 /// Read one line from the terminal; `hidden` turns the echo off.
 fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
-    eprint!("{prompt}");
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+    let terminal = stdin.is_terminal();
+    // The question comes last, so that an answer right after it stays hidden.
+    #[cfg(unix)]
+    let _echo_guard = (hidden && terminal)
+        .then(TerminalEchoGuard::new)
+        .transpose()?;
+    eprint!("{prompt}");
+    if !terminal {
         return Err(HandlerError::operation(
             "cannot prompt for password: stdin is not a terminal (set SYMFRITZ_PASSWORD instead)",
         ));
     }
     #[cfg(unix)]
     {
-        let _echo_guard = hidden.then(TerminalEchoGuard::new).transpose()?;
         // Blocking stdin does not wake for the ctrlc handler on every Unix
         // platform. Keep the echo guard on this thread so cancellation can
         // restore the terminal before the process exits.

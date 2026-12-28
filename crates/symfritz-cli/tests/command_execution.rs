@@ -1604,11 +1604,11 @@ fn pin_json(output: &Output) -> Value {
     serde_json::from_str(&pin_output(output)).expect("hosts pin JSON")
 }
 
-/// Runs a command on a pseudo-terminal and answers each prompt in turn. The
-/// password answer waits until the echo is off, as a person typing would.
+/// Runs a command on a pseudo-terminal and answers each prompt at once, faster
+/// than a person: a password must stay hidden from the first moment.
 #[cfg(unix)]
 const PTY_DRIVER: &str = r#"
-import os, pty, sys, termios, time
+import os, pty, sys
 answers = sys.argv[1].split("\n") if sys.argv[1] else []
 pid, terminal = pty.fork()
 if pid == 0:
@@ -1624,10 +1624,6 @@ while True:
         break
     output += chunk
     if answers and output[answered:].endswith(b": "):
-        if b"password for" in output[answered:]:
-            deadline = time.monotonic() + 10
-            while termios.tcgetattr(terminal)[3] & termios.ECHO and time.monotonic() < deadline:
-                time.sleep(0.01)
         answered = len(output)
         os.write(terminal, answers.pop(0).encode() + b"\n")
 sys.stdout.buffer.write(output.replace(b"\r\n", b"\n"))
@@ -1642,9 +1638,15 @@ fn first_run_reaches_a_working_status_by_following_the_printed_steps() {
     let mock = MockBox::start();
     let bin = mock.home.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    // Stand-ins shadow the real SymVault and Keychain tools.
+    // Stand-ins shadow the real SymVault and Keychain tools. The slow `stty`
+    // leaves enough time to see a password that is typed too early.
     let vault = "if [ \"$1\" = set ]; then cat > \"$HOME/vault\"; else cat \"$HOME/vault\"; fi";
-    for (name, script) in [("symvault", vault), ("security", "cat > /dev/null")] {
+    let slow = "[ \"$1\" != -echo ] || sleep 0.2; exec /bin/stty \"$@\"";
+    for (name, script) in [
+        ("symvault", vault),
+        ("security", "cat > /dev/null"),
+        ("stty", slow),
+    ] {
         let tool = bin.join(name);
         std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1761,4 +1763,12 @@ fn first_run_reaches_a_working_status_by_following_the_printed_steps() {
             "{doctor}"
         );
     }
+
+    // If hiding the input fails halfway, the terminal gets its settings back.
+    let failing = "#!/bin/sh\ncase $1 in -g) echo before;; -echo) exit 1;; *) echo \"$1\" > \"$HOME/restored\";; esac\n";
+    std::fs::write(bin.join("stty"), failing).unwrap();
+    let failed = terminal("", &["auth", "store", "--symvault", "other.path"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let restored = std::fs::read_to_string(mock.home.join("restored"));
+    assert_eq!(restored.unwrap(), "before\n");
 }
