@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeMap,
     fmt::Display,
-    io::{self, IsTerminal, Read, Write},
-    net::{IpAddr, ToSocketAddrs},
+    io::{self, IsTerminal, Write},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     process::{Command as ProcessCommand, ExitCode},
     sync::{
         OnceLock,
@@ -42,8 +42,7 @@ use symfritz_core::{
 use symfritz_mcp::{CancellationToken, Capabilities as McpCapabilities, Server as McpServer};
 use symfritz_tr064::{
     BlockingHttpTransport, Call as TrCall, Client as Tr064Client, CnonceSource, Diagnosis,
-    DslLineStats, ErrorKind, Host, HttpTransportConfig, LogEvent, Radio, Service, Status,
-    StatusFailure, TrafficData, WlanClient,
+    ErrorKind, Host, HttpTransportConfig, LogEvent, Service, Status, StatusFailure, TrafficData,
 };
 use url::Url;
 
@@ -60,15 +59,16 @@ const EXIT_OPERATION: u8 = 1;
 const EXIT_NO_AUTH: u8 = 3;
 /// Documented exit code for a canceled command (CLI-010 / MCP-004).
 const EXIT_CANCEL: u8 = 130;
+const LOGIN_HINT: &str = "Run: symfritz auth login";
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MCP_CANCELLATION: OnceLock<CancellationToken> = OnceLock::new();
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct HandlerError {
     message: String,
     exit_code: u8,
-    kind: String,
-    hint: Option<String>,
+    kind: &'static str,
+    hint: Option<&'static str>,
     status: bool,
     service: String,
     action: String,
@@ -76,76 +76,43 @@ struct HandlerError {
 }
 
 impl HandlerError {
-    fn operation(message: impl Into<String>) -> Self {
+    fn new(exit_code: u8, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            exit_code: EXIT_OPERATION,
-            kind: "unavailable".to_owned(),
-            hint: None,
-            status: false,
-            service: String::new(),
-            action: String::new(),
-            raw: String::new(),
+            exit_code,
+            kind,
+            ..Self::default()
         }
+    }
+
+    fn operation(message: impl Into<String>) -> Self {
+        Self::new(EXIT_OPERATION, "unavailable", message)
     }
 
     fn auth(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
-            exit_code: EXIT_NO_AUTH,
-            kind: "auth".to_owned(),
-            hint: Some("Run: symfritz auth login".to_owned()),
-            status: false,
-            service: String::new(),
-            action: String::new(),
-            raw: String::new(),
+            hint: Some(LOGIN_HINT),
+            ..Self::new(EXIT_NO_AUTH, "auth", message)
         }
     }
 
     fn config(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            exit_code: EXIT_CONFIG,
-            kind: "validation".to_owned(),
-            hint: None,
-            status: false,
-            service: String::new(),
-            action: String::new(),
-            raw: String::new(),
-        }
+        Self::new(EXIT_CONFIG, "validation", message)
     }
 
     /// Cancellation was requested at a command boundary; `main` reports the
     /// documented cancel exit 130 and prints no output for it.
     fn cancelled() -> Self {
-        Self {
-            message: "operation cancelled".to_owned(),
-            exit_code: EXIT_CANCEL,
-            kind: "cancelled".to_owned(),
-            hint: None,
-            status: false,
-            service: String::new(),
-            action: String::new(),
-            raw: String::new(),
-        }
+        Self::new(EXIT_CANCEL, "cancelled", "operation cancelled")
     }
 
     fn from_operation(context: &str, error: impl Display) -> Self {
-        Self {
-            message: format!("{context}: {error}"),
-            exit_code: EXIT_OPERATION,
-            kind: "unavailable".to_owned(),
-            hint: None,
-            status: false,
-            service: String::new(),
-            action: String::new(),
-            raw: String::new(),
-        }
+        Self::operation(format!("{context}: {error}"))
     }
 
     /// The hint, unless the message already names the hinted command.
     fn extra_hint(&self) -> Option<&str> {
-        self.hint.as_deref().filter(|hint| {
+        self.hint.filter(|hint| {
             !self
                 .message
                 .contains(hint.strip_prefix("Run: ").unwrap_or(hint))
@@ -175,21 +142,22 @@ impl HandlerError {
             ErrorKind::Internal => "internal",
             ErrorKind::Unknown => "unavailable",
         };
-        let unauthorized = symfritz_tr064::error_kind(error) == ErrorKind::Unauthorized;
+        let unauthorized = kind == "unauthorized";
         let (service, action, raw) = error.structured_fields();
         Self {
-            message: format!("{context}: {error}"),
-            exit_code: if unauthorized {
-                EXIT_NO_AUTH
-            } else {
-                EXIT_OPERATION
-            },
-            kind: kind.to_owned(),
-            hint: unauthorized.then(|| "Run: symfritz auth login".to_owned()),
-            status: false,
+            hint: unauthorized.then_some(LOGIN_HINT),
             service,
             action,
             raw,
+            ..Self::new(
+                if unauthorized {
+                    EXIT_NO_AUTH
+                } else {
+                    EXIT_OPERATION
+                },
+                kind,
+                format!("{context}: {error}"),
+            )
         }
     }
 }
@@ -388,15 +356,15 @@ fn main() -> ExitCode {
             if format != OutputFormat::Text && error.exit_code != EXIT_CONFIG && !error.status {
                 let payload = ErrorOutput {
                     error: ErrorDetails {
-                        kind: &error.kind,
+                        kind: error.kind,
                         service: &error.service,
                         action: &error.action,
                         raw: &error.raw,
                         message: &error.message,
                     },
                 };
-                if let Err(render_error) = output::write(&mut std::io::stdout(), &payload, format) {
-                    eprintln!("Error: {render_error}");
+                if let Err(error) = print_structured(&payload, format) {
+                    eprintln!("Error: {error}");
                 }
             } else {
                 eprintln!("Error: {}", error.message);
@@ -505,8 +473,7 @@ fn execute_status(args: StatusArgs, format: OutputFormat) -> Result<(), HandlerE
     let payload = status_payload(&status, &cpu);
 
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
         if let Some(source) = failure {
             let mut error = HandlerError::from_client("status failed", &source);
             error.status = true;
@@ -656,8 +623,7 @@ fn execute_host_get(
 ) -> Result<(), HandlerError> {
     let host = lookup_host(client, &args)?;
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &host, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&host, format)?;
     } else {
         println!("Name:    {}", or_dash(&host.name));
         println!("IP:      {}", or_dash(&host.ip));
@@ -755,8 +721,7 @@ fn execute_host_pin(
         changed,
     };
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &result, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&result, format)?;
     } else {
         let state = if pin { "pinned" } else { "unpinned" };
         let suffix = if changed { "" } else { " (unchanged)" };
@@ -846,8 +811,7 @@ fn read_edit_device(
 
 fn render_hosts(hosts: &[Host], format: OutputFormat) -> Result<(), HandlerError> {
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &hosts, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&hosts, format)?;
     } else if hosts.is_empty() {
         println!("No hosts found.");
     } else {
@@ -895,16 +859,14 @@ fn execute_wlan(
     let Some(subcommand) = command.command else {
         return print_help(&[String::from("wlan")]);
     };
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     match subcommand {
         WlanSubcommand::Radios => {
             let radios = client
                 .radios(0)
                 .map_err(|error| HandlerError::from_client("wlan radios failed", &error))?;
             if format != OutputFormat::Text {
-                output::write(&mut std::io::stdout(), &radios, format)
-                    .map_err(|error| HandlerError::operation(error.to_string()))?;
+                print_structured(&radios, format)?;
             } else {
                 println!(
                     "{:<3} {:<24} {:<8} {:<8} STANDARD",
@@ -930,8 +892,7 @@ fn execute_wlan(
                 .all_wlan_clients(0)
                 .map_err(|error| HandlerError::from_client("wlan clients failed", &error))?;
             if format != OutputFormat::Text {
-                output::write(&mut std::io::stdout(), &clients, format)
-                    .map_err(|error| HandlerError::operation(error.to_string()))?;
+                print_structured(&clients, format)?;
             } else {
                 println!(
                     "{:<3} {:<17} {:<15} {:<7} SPEED",
@@ -957,8 +918,7 @@ fn execute_wlan(
                     .guest_wlan_status(index)
                     .map_err(|error| HandlerError::from_client("guest status failed", &error))?;
                 if format != OutputFormat::Text {
-                    output::write(&mut std::io::stdout(), &radio, format)
-                        .map_err(|error| HandlerError::operation(error.to_string()))?;
+                    print_structured(&radio, format)?;
                 } else {
                     println!(
                         "Guest WLAN (index {}): SSID={:?} enabled={}",
@@ -980,8 +940,7 @@ fn execute_wlan(
                         index,
                         enabled: enable,
                     };
-                    output::write(&mut std::io::stdout(), &payload, format)
-                        .map_err(|error| HandlerError::operation(error.to_string()))?;
+                    print_structured(&payload, format)?;
                 } else {
                     println!(
                         "Guest WLAN (index {index}) {}.",
@@ -995,14 +954,12 @@ fn execute_wlan(
 }
 
 fn execute_dsl(format: OutputFormat) -> Result<(), HandlerError> {
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     let stats = client
         .dsl_line_stats()
         .map_err(|error| HandlerError::from_client("dsl stats failed", &error))?;
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &stats, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&stats, format)?;
     } else {
         println!(
             "DSL Line Statistics{}:",
@@ -1028,23 +985,20 @@ fn execute_dsl(format: OutputFormat) -> Result<(), HandlerError> {
 }
 
 fn execute_traffic(args: TrafficArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
 
     loop {
         let stats = client
             .online_monitor()
             .map_err(|error| HandlerError::from_client("traffic failed", &error))?;
-        if args.watch {
-            write_traffic_watch_snapshot(&stats, format)?;
-        } else if format != OutputFormat::Text {
-            output::write(&mut io::stdout(), &stats, format)
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-        } else {
-            print_traffic(&stats);
-            io::stdout()
-                .flush()
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
+        match format {
+            OutputFormat::Text => print_traffic(&stats),
+            // One compact object per line, so a reader can follow the stream.
+            OutputFormat::Json if args.watch => serde_json::to_string(&stats)
+                .map_err(io::Error::from)
+                .and_then(|line| writeln!(io::stdout(), "{line}"))
+                .map_err(|error| HandlerError::operation(error.to_string()))?,
+            _ => print_structured(&stats, format)?,
         }
 
         if !args.watch {
@@ -1068,40 +1022,6 @@ fn wait_for_interval(interval: Duration) -> bool {
     true
 }
 
-fn write_traffic_watch_snapshot(
-    stats: &TrafficData,
-    format: OutputFormat,
-) -> Result<(), HandlerError> {
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    match format {
-        OutputFormat::Json => {
-            serde_json::to_writer(&mut writer, stats)
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-            writer
-                .write_all(b"\n")
-                .and_then(|()| writer.flush())
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-        }
-        OutputFormat::Text => {
-            drop(writer);
-            print_traffic(stats);
-            io::stdout()
-                .flush()
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-        }
-        OutputFormat::Yaml => {
-            let rendered = output::render(stats, format)
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-            writer
-                .write_all(rendered.as_bytes())
-                .and_then(|()| writer.flush())
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-        }
-    }
-    Ok(())
-}
-
 fn execute_calls(args: CallsArgs, format: OutputFormat) -> Result<(), HandlerError> {
     let call_type = match args.call_type.to_ascii_lowercase().as_str() {
         "all" => symfritz_tr064::CALL_ALL,
@@ -1115,8 +1035,7 @@ fn execute_calls(args: CallsArgs, format: OutputFormat) -> Result<(), HandlerErr
             )));
         }
     };
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     let calls = client
         .calls(
             call_type,
@@ -1126,8 +1045,7 @@ fn execute_calls(args: CallsArgs, format: OutputFormat) -> Result<(), HandlerErr
         .map_err(|error| HandlerError::from_client("calls failed", &error))?;
     let calls: Vec<CallOutput<'_>> = calls.iter().map(CallOutput::from).collect();
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &calls, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&calls, format)?;
     } else if calls.is_empty() {
         println!("No calls found.");
     } else {
@@ -1218,15 +1136,13 @@ impl CallOutput<'_> {
 }
 
 fn execute_log(args: LogArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     let events = client
         .device_log(&args.filter)
         .map_err(|error| HandlerError::from_client("log failed", &error))?;
     if format != OutputFormat::Text {
         let events: Vec<LogOutput<'_>> = events.iter().map(LogOutput::from).collect();
-        output::write(&mut std::io::stdout(), &events, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&events, format)?;
     } else if events.is_empty() {
         println!("No log events found.");
     } else {
@@ -1273,8 +1189,7 @@ fn execute_services(format: OutputFormat) -> Result<(), HandlerError> {
         .map_err(|error| HandlerError::from_client("discovery failed", &error))?;
     let services: Vec<ServiceOutput<'_>> = services.iter().map(ServiceOutput::from).collect();
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &services, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&services, format)?;
     } else {
         for service in &services {
             println!("{:<60} {}", service.service_type, service.control_url);
@@ -1314,8 +1229,7 @@ fn execute_call(args: CallArgs, format: OutputFormat) -> Result<(), HandlerError
         };
         arguments.insert(key.to_owned(), value.to_owned());
     }
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     let service = if let Some(service) = service_by_shortcut(&args.service) {
         service
     } else {
@@ -1326,8 +1240,7 @@ fn execute_call(args: CallArgs, format: OutputFormat) -> Result<(), HandlerError
     let values = client
         .call(&service, &args.action, &arguments)
         .map_err(|error| HandlerError::from_client("tr064 call failed", &error))?;
-    output::write(&mut std::io::stdout(), &values, format)
-        .map_err(|error| HandlerError::operation(error.to_string()))
+    print_structured(&values, format)
 }
 
 fn service_by_shortcut(name: &str) -> Option<Service> {
@@ -1346,8 +1259,7 @@ fn service_by_shortcut(name: &str) -> Option<Service> {
 }
 
 fn execute_dial(args: symfritz_cli::cli::OneArg, format: OutputFormat) -> Result<(), HandlerError> {
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     client
         .dial(&args.number)
         .map_err(|error| HandlerError::from_client("dial failed", &error))?;
@@ -1357,8 +1269,7 @@ fn execute_dial(args: symfritz_cli::cli::OneArg, format: OutputFormat) -> Result
             action: "dial",
             number: &args.number,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("Dialing {}...", args.number);
     }
@@ -1366,8 +1277,7 @@ fn execute_dial(args: symfritz_cli::cli::OneArg, format: OutputFormat) -> Result
 }
 
 fn execute_hangup(format: OutputFormat) -> Result<(), HandlerError> {
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     client
         .hangup()
         .map_err(|error| HandlerError::from_client("hangup failed", &error))?;
@@ -1376,8 +1286,7 @@ fn execute_hangup(format: OutputFormat) -> Result<(), HandlerError> {
             ok: true,
             action: "hangup",
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("Hanging up...");
     }
@@ -1390,8 +1299,7 @@ fn execute_reboot(args: RebootArgs, format: OutputFormat) -> Result<(), HandlerE
             "confirmation required: refusing to reboot without --yes",
         ));
     }
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     client
         .reboot()
         .map_err(|error| HandlerError::from_client("reboot failed", &error))?;
@@ -1406,8 +1314,7 @@ fn execute_reboot(args: RebootArgs, format: OutputFormat) -> Result<(), HandlerE
             action: "reboot",
             triggered: true,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("Reboot triggered.");
     }
@@ -1418,8 +1325,7 @@ fn execute_wol(args: WolArgs, format: OutputFormat) -> Result<(), HandlerError> 
     if args.mac.is_none() && args.host.is_none() {
         return Err(HandlerError::config("provide a host argument or --mac"));
     }
-    let (config, password) = load_connection()?;
-    let mut client = make_tr064(&config.box_config, &password)?;
+    let mut client = connect_tr064()?;
     let mac = if let Some(mac) = args.mac {
         mac
     } else {
@@ -1445,8 +1351,7 @@ fn execute_wol(args: WolArgs, format: OutputFormat) -> Result<(), HandlerError> 
             action: "wol",
             mac: &mac,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("Wake-on-LAN packet sent to {mac}.");
     }
@@ -1505,8 +1410,7 @@ fn execute_auth_trust(args: TrustArgs, format: OutputFormat) -> Result<(), Handl
             host: &host,
             reset,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else if reset {
         println!(
             "Reset certificate pin for {host}.\nNext TLS connection will pin the current certificate."
@@ -1542,8 +1446,7 @@ fn execute_auth_test(format: OutputFormat) -> Result<(), HandlerError> {
             tr064_ok,
             valid: true,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
         return Ok(());
     }
     println!("Credential source: {}", result.source);
@@ -1641,8 +1544,7 @@ fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), H
             tr064_ok,
             stored: true,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!(
             "Verified: web login ✓  TR-064 {}",
@@ -1739,8 +1641,7 @@ fn execute_auth_store(args: AuthStoreArgs, format: OutputFormat) -> Result<(), H
             backend: &backend,
             stored: true,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("Stored in {backend}.");
         if !hint.is_empty() {
@@ -2207,6 +2108,12 @@ fn execute_mcp() -> Result<(), HandlerError> {
         .map_err(|error| HandlerError::from_operation("mcp server failed", error))
 }
 
+/// Writes a JSON or YAML payload to stdout.
+fn print_structured<T: Serialize>(value: &T, format: OutputFormat) -> Result<(), HandlerError> {
+    output::write(&mut io::stdout(), value, format)
+        .map_err(|error| HandlerError::operation(error.to_string()))
+}
+
 fn load_connection() -> Result<(Config, String), HandlerError> {
     let config = symfritz_core::config::load_config().map_err(config_error)?;
     let result = resolve(&SecretOptions::from(&config.box_config)).map_err(secret_error)?;
@@ -2223,32 +2130,44 @@ fn load_connection() -> Result<(Config, String), HandlerError> {
     Ok((config, result.password))
 }
 
+/// Connects to the configured box with the configured credential.
+fn connect_tr064() -> Result<Tr064Client<BlockingHttpTransport, RandomCnonce>, HandlerError> {
+    let (config, password) = load_connection()?;
+    make_tr064(&config.box_config, &password)
+}
+
+fn make_transport(
+    box_config: &BoxConfig,
+    origin: &Url,
+    purpose: &str,
+) -> Result<BlockingHttpTransport, HandlerError> {
+    let pin_store = PinStore::default_path()
+        .ok_or_else(|| HandlerError::config("cannot determine home directory"))?;
+    let mut transport = BlockingHttpTransport::new(HttpTransportConfig {
+        insecure_tls: box_config.insecure_tls,
+        allow_http_fallback: box_config.allow_http_fallback,
+        timeout: box_config.timeout(),
+        ..HttpTransportConfig::new(origin.clone(), PinStore::new(pin_store))
+    })
+    .map_err(|error| {
+        HandlerError::from_operation(&format!("failed to create {purpose} transport"), error)
+    })?;
+    // Share the signal handler's flag with every dispatch, so neither a
+    // pending Digest challenge nor the SID login can turn into an
+    // authenticated retry after cancellation.
+    transport.set_cancellation(std::sync::Arc::new(|| {
+        CANCEL_REQUESTED.load(Ordering::SeqCst)
+    }));
+    Ok(transport)
+}
+
 fn make_tr064(
     box_config: &BoxConfig,
     password: &str,
 ) -> Result<Tr064Client<BlockingHttpTransport, RandomCnonce>, HandlerError> {
     let origin = origin_url(box_config, true)?;
-    let pin_store = PinStore::default_path()
-        .ok_or_else(|| HandlerError::config("cannot determine home directory"))?;
-    let mut transport = BlockingHttpTransport::new(HttpTransportConfig {
-        origin: origin.clone(),
-        pin_store: PinStore::new(pin_store),
-        insecure_tls: box_config.insecure_tls,
-        allow_http_fallback: box_config.allow_http_fallback,
-        timeout: box_config.timeout(),
-        warning_sink: Some(std::sync::Arc::new(|message| {
-            eprintln!("warning: {message}")
-        })),
-    })
-    .map_err(|error| HandlerError::from_operation("failed to create TR-064 transport", error))?;
-    // Share the signal handler's flag with every TR-064 dispatch so a
-    // pending Digest challenge can never turn into an authenticated retry
-    // after cancellation.
-    transport.set_cancellation(std::sync::Arc::new(|| {
-        CANCEL_REQUESTED.load(Ordering::SeqCst)
-    }));
     Ok(Tr064Client::new(
-        transport,
+        make_transport(box_config, &origin, "TR-064")?,
         RandomCnonce,
         origin.as_str(),
         &box_config.user,
@@ -2261,26 +2180,8 @@ fn make_web(
     password: &str,
 ) -> Result<AhaClient<BlockingHttpTransport, SystemClock>, HandlerError> {
     let origin = origin_url(box_config, false)?;
-    let pin_store = PinStore::default_path()
-        .ok_or_else(|| HandlerError::config("cannot determine home directory"))?;
-    let mut transport = BlockingHttpTransport::new(HttpTransportConfig {
-        origin: origin.clone(),
-        pin_store: PinStore::new(pin_store),
-        insecure_tls: box_config.insecure_tls,
-        allow_http_fallback: box_config.allow_http_fallback,
-        timeout: box_config.timeout(),
-        warning_sink: Some(std::sync::Arc::new(|message| {
-            eprintln!("warning: {message}")
-        })),
-    })
-    .map_err(|error| HandlerError::from_operation("failed to create web transport", error))?;
-    // The web client shares the same boundary: its SID login retry is
-    // refused once cancellation has been requested.
-    transport.set_cancellation(std::sync::Arc::new(|| {
-        CANCEL_REQUESTED.load(Ordering::SeqCst)
-    }));
     Ok(AhaClient::new(
-        transport,
+        make_transport(box_config, &origin, "web")?,
         SystemClock,
         origin.as_str(),
         &box_config.user,
@@ -2454,10 +2355,6 @@ fn print_traffic_category(name: &str, values: &[f64]) {
     println!("│  {name:<50} {:>12} │", format_speed(value));
 }
 
-// Keep these imports and model names visible to rustdoc users of the binary crate.
-#[allow(dead_code)]
-fn _model_markers(_: (DslLineStats, LogEvent, Radio, WlanClient)) {}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2487,6 +2384,35 @@ mod tests {
             assert_eq!(call.other_party(), expected, "type {call_type}");
             assert_ne!(super::call_type_text(call_type), "unknown");
         }
+    }
+
+    #[test]
+    fn detection_accepts_a_description_longer_than_it_reads() {
+        use super::DetectionRuntime;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for status in ["200 OK", "404 Not Found"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+                let body = format!(
+                    "<root xmlns=\"urn:dslforum-org:device-1-0\">{}</root>",
+                    " ".repeat(20_000)
+                );
+                // The probe hangs up as soon as it has read enough.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut runtime = super::SystemDetectionRuntime;
+        assert!(runtime.probe(address.ip(), address.port()));
+        assert!(!runtime.probe(address.ip(), address.port()));
+        server.join().unwrap();
     }
 
     #[test]
@@ -2619,7 +2545,7 @@ mod tests {
         let error = HandlerError::auth("invalid credential: credential rejected by box");
         let value = serde_json::to_value(ErrorOutput {
             error: ErrorDetails {
-                kind: &error.kind,
+                kind: error.kind,
                 service: &error.service,
                 action: &error.action,
                 raw: &error.raw,
@@ -2645,10 +2571,7 @@ fn execute_diagnose(args: DiagnoseArgs, format: OutputFormat) -> Result<(), Hand
             let reference = args.host.ok_or_else(|| {
                 HandlerError::config("diagnose requires a host or the router subcommand")
             })?;
-            let mut client = {
-                let (config, password) = load_connection()?;
-                make_tr064(&config.box_config, &password)?
-            };
+            let mut client = connect_tr064()?;
             let diagnosis = client.diagnose(
                 &reference,
                 symfritz_tr064::DiagnoseOptions {
@@ -2676,10 +2599,9 @@ fn execute_diagnose_router(ports: Vec<u16>, format: OutputFormat) -> Result<(), 
         .map_err(secret_error)?
         .password;
     let configured_host = config.box_config.host.clone();
-    let mut detector = SystemDetectionRuntime::new()?;
     let router_host = match std::env::var("SYMFRITZ_HOST") {
         Ok(value) if !value.is_empty() => value,
-        _ => discover_box_with(&mut detector, &configured_host)?,
+        _ => discover_box_with(&mut SystemDetectionRuntime, &configured_host)?,
     };
     config.box_config.host = router_host.clone();
     let mut client = make_tr064(&config.box_config, &password)?;
@@ -2712,8 +2634,7 @@ fn render_diagnosis(
     title: &str,
 ) -> Result<(), HandlerError> {
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), diagnosis, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(diagnosis, format)?;
     } else {
         println!("{title}");
         for check in &diagnosis.checks {
@@ -2783,22 +2704,8 @@ trait DetectionRuntime {
     fn probe(&mut self, ip: IpAddr, port: u16) -> bool;
 }
 
-struct SystemDetectionRuntime {
-    client: reqwest::blocking::Client,
-}
-impl SystemDetectionRuntime {
-    fn new() -> Result<Self, HandlerError> {
-        let client = reqwest::blocking::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .timeout(std::time::Duration::from_secs(3))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                HandlerError::from_operation("failed to create discovery client", error)
-            })?;
-        Ok(Self { client })
-    }
-}
+struct SystemDetectionRuntime;
+
 impl DetectionRuntime for SystemDetectionRuntime {
     fn resolve(&mut self, host: &str) -> Vec<IpAddr> {
         if let Ok(ip) = host.parse() {
@@ -2833,29 +2740,18 @@ impl DetectionRuntime for SystemDetectionRuntime {
         }
     }
     fn probe(&mut self, ip: IpAddr, port: u16) -> bool {
-        let host = match ip {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        let url = format!(
-            "{}://{host}:{port}/tr64desc.xml",
-            if port == 49_443 { "https" } else { "http" }
-        );
-        let Ok(response) = self.client.get(url).send() else {
+        let scheme = if port == 49_443 { "https" } else { "http" };
+        let Ok(origin) = Url::parse(&format!("{scheme}://{}", SocketAddr::new(ip, port))) else {
             return false;
         };
-        if response.status() != reqwest::StatusCode::OK {
-            return false;
-        }
-        let mut body = Vec::with_capacity(4096);
-        if response.take(4096).read_to_end(&mut body).is_err() {
-            return false;
-        }
-        body.windows(b"urn:schemas-upnp-org:device-1-0".len())
-            .any(|window| window == b"urn:schemas-upnp-org:device-1-0")
-            || body
-                .windows(b"urn:dslforum-org:device-1-0".len())
-                .any(|window| window == b"urn:dslforum-org:device-1-0")
+        // The probe sends no login, so it takes any certificate and pins none.
+        let config = HttpTransportConfig {
+            insecure_tls: true,
+            timeout: Duration::from_secs(3),
+            ..HttpTransportConfig::new(origin.clone(), PinStore::new(""))
+        };
+        BlockingHttpTransport::new(config)
+            .is_ok_and(|mut transport| symfritz_tr064::probe_tr064(&mut transport, &origin))
     }
 }
 
@@ -2902,22 +2798,6 @@ struct DetectOutput {
     host: String,
     ip: String,
     ready: bool,
-    #[serde(skip_serializing_if = "is_zero_i32")]
-    downstream_max_bit_rate: i32,
-    #[serde(skip_serializing_if = "is_zero_i32")]
-    upstream_max_bit_rate: i32,
-    #[serde(skip_serializing_if = "is_zero_f64")]
-    current_downstream_bps: f64,
-    #[serde(skip_serializing_if = "is_zero_f64")]
-    current_upstream_bps: f64,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    is_reduced_dataset: bool,
-}
-fn is_zero_i32(value: &i32) -> bool {
-    *value == 0
-}
-fn is_zero_f64(value: &f64) -> bool {
-    *value == 0.0
 }
 
 fn execute_detect(format: OutputFormat) -> Result<(), HandlerError> {
@@ -2929,24 +2809,14 @@ fn execute_detect(format: OutputFormat) -> Result<(), HandlerError> {
         }
     };
     let configured_host = config.box_config.host;
-    let mut runtime = SystemDetectionRuntime::new()?;
-    let ip = discover_box_with(&mut runtime, &configured_host)?;
+    let ip = discover_box_with(&mut SystemDetectionRuntime, &configured_host)?;
     if format != OutputFormat::Text {
-        output::write(
-            &mut std::io::stdout(),
-            &DetectOutput {
-                host: configured_host,
-                ip,
-                ready: true,
-                downstream_max_bit_rate: 0,
-                upstream_max_bit_rate: 0,
-                current_downstream_bps: 0.0,
-                current_upstream_bps: 0.0,
-                is_reduced_dataset: false,
-            },
-            format,
-        )
-        .map_err(|error| HandlerError::operation(error.to_string()))?;
+        let payload = DetectOutput {
+            host: configured_host,
+            ip,
+            ready: true,
+        };
+        print_structured(&payload, format)?;
     } else {
         println!("Detected FRITZ!Box at: {ip}");
         if ip != configured_host {
@@ -2967,8 +2837,7 @@ fn execute_mesh(format: OutputFormat) -> Result<(), HandlerError> {
         .mesh_topology(&mut tr064)
         .map_err(|error| HandlerError::from_operation("mesh failed", error))?;
     if format != OutputFormat::Text {
-        output::write(&mut std::io::stdout(), &topology, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&topology, format)?;
         return Ok(());
     }
     for node in &topology.nodes {
@@ -3062,8 +2931,7 @@ fn execute_home_switch(args: HomeSwitchArgs, format: OutputFormat) -> Result<(),
             ain: &args.ain,
             state: state_text,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("OK: {} -> {}", args.ain, state_text);
     }
@@ -3102,8 +2970,7 @@ fn execute_home_temp(args: HomeTempArgs, format: OutputFormat) -> Result<(), Han
             ain: &args.ain,
             temperature: &args.temperature,
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
     } else {
         println!("OK: {} -> {}", args.ain, args.temperature);
     }
@@ -3118,8 +2985,7 @@ fn execute_home_list(args: HomeListArgs, format: OutputFormat) -> Result<(), Han
             .map_err(|error| HandlerError::from_client("device list failed", &error))?;
         if format != OutputFormat::Text {
             let values: Vec<_> = devices.iter().map(HomeautoOutput::from).collect();
-            output::write(&mut std::io::stdout(), &values, format)
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
+            print_structured(&values, format)?;
         } else if devices.is_empty() {
             println!("No TR-064 smart-home devices found.");
         } else {
@@ -3150,8 +3016,7 @@ fn execute_home_list(args: HomeListArgs, format: OutputFormat) -> Result<(), Han
             devices: devices.iter().map(AhaDeviceOutput::from).collect(),
             groups: groups.iter().map(AhaGroupOutput::from).collect(),
         };
-        output::write(&mut std::io::stdout(), &payload, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&payload, format)?;
         return Ok(());
     }
     if devices.is_empty() && groups.is_empty() {
@@ -3649,8 +3514,7 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
             }
         );
     } else {
-        output::write(&mut std::io::stdout(), &report, format)
-            .map_err(|error| HandlerError::operation(error.to_string()))?;
+        print_structured(&report, format)?;
     }
     if report.healthy {
         Ok(())
@@ -3686,24 +3550,29 @@ fn check_for_update(current: &str) -> Result<Option<LatestRelease>, String> {
     let Some(current) = parse_stable_version(current) else {
         return Ok(None);
     };
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .get("https://api.github.com/repos/danieljustus/symaira-fritz/releases/latest")
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", format!("symfritz-updatecheck/{VERSION}"))
-        .send()
-        .map_err(|error| error.to_string())?;
-    if response.status() != reqwest::StatusCode::OK {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let mut response =
+        ureq::get("https://api.github.com/repos/danieljustus/symaira-fritz/releases/latest")
+            .config()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .tls_config(tls)
+            .build()
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", format!("symfritz-updatecheck/{VERSION}"))
+            .call()
+            .map_err(|error| error.to_string())?;
+    if response.status() != 200 {
         return Err(format!("GitHub API returned HTTP {}", response.status()));
     }
-    let mut body = Vec::new();
-    response
-        .take(1 << 20)
-        .read_to_end(&mut body)
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(1 << 20)
+        .read_to_vec()
         .map_err(|error| error.to_string())?;
     let release: LatestRelease = serde_json::from_slice(&body)
         .map_err(|error| format!("decode latest release response: {error}"))?;
@@ -3850,7 +3719,7 @@ mod mcp_output_tests {
             render(mcp_serialized(&mesh)),
             "{\"schema_version\":\"1\",\"nodes\":[]}"
         );
-        let wlan = WlanClient {
+        let wlan = symfritz_tr064::WlanClient {
             radio_index: 1,
             mac: "00:11:22:33:44:55".to_owned(),
             ip: "192.168.178.20".to_owned(),

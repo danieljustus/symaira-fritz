@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
     sync::{
         Arc, Once,
@@ -176,9 +176,8 @@ impl BlockingHttpTransport {
         };
         let tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|error| HttpTransportError::Request {
-                url: redact_url(&config.origin),
-                message: format!("TLS configuration failed: {error}"),
+            .map_err(|error| {
+                request_error(&config.origin, format!("TLS configuration failed: {error}"))
             })?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -235,19 +234,11 @@ impl BlockingHttpTransport {
 
     fn execute(&self, request: &Request, url: &Url) -> Result<Response, HttpTransportError> {
         let deadline = Instant::now() + self.timeout;
-        let mut stream = self.connect(url, deadline)?;
+        let stream = self.connect(url, deadline)?;
         if url.scheme() == "https" {
-            let server_name = server_name(url).map_err(|message| HttpTransportError::Request {
-                url: redact_url(url),
-                message,
-            })?;
-            let connection =
-                ClientConnection::new(self.tls_config.clone(), server_name).map_err(|error| {
-                    HttpTransportError::Request {
-                        url: redact_url(url),
-                        message: format!("TLS handshake failed: {error}"),
-                    }
-                })?;
+            let server_name = server_name(url).map_err(|message| request_error(url, message))?;
+            let connection = ClientConnection::new(self.tls_config.clone(), server_name)
+                .map_err(|error| request_error(url, format!("TLS handshake failed: {error}")))?;
             let mut tls = StreamOwned::new(connection, stream);
             tls.conn
                 .complete_io(&mut tls.sock)
@@ -257,57 +248,18 @@ impl BlockingHttpTransport {
                     .conn
                     .peer_certificates()
                     .and_then(|certificates| certificates.first())
-                    .ok_or_else(|| HttpTransportError::Request {
-                        url: redact_url(url),
-                        message: "TLS peer certificate is unavailable".to_owned(),
-                    })?;
+                    .ok_or_else(|| request_error(url, "TLS peer certificate is unavailable"))?;
                 self.record_peer_pin(url, certificate)?;
             }
-            write_request(&mut tls, request, url, deadline)
-                .map_err(|error| classify_io_error(error, url, "writing request"))?;
-            let mut reader = BufferedReader::new(tls);
-            let (status, headers) = read_response_headers(&mut reader, url, deadline)?;
-            let body = read_response_body(
-                &mut reader,
-                status,
-                &headers,
-                request.response_limit.min(DEFAULT_RESPONSE_LIMIT),
-                url,
-                deadline,
-            )?;
-            Ok(Response {
-                status,
-                headers,
-                body,
-            })
-        } else {
-            write_request(&mut stream, request, url, deadline)
-                .map_err(|error| classify_io_error(error, url, "writing request"))?;
-            let mut reader = BufferedReader::new(stream);
-            let (status, headers) = read_response_headers(&mut reader, url, deadline)?;
-            let body = read_response_body(
-                &mut reader,
-                status,
-                &headers,
-                request.response_limit.min(DEFAULT_RESPONSE_LIMIT),
-                url,
-                deadline,
-            )?;
-            Ok(Response {
-                status,
-                headers,
-                body,
-            })
+            return exchange(tls, request, url, deadline);
         }
+        exchange(stream, request, url, deadline)
     }
 
     fn connect(&self, url: &Url, deadline: Instant) -> Result<TcpStream, HttpTransportError> {
         let port = url
             .port_or_known_default()
-            .ok_or_else(|| HttpTransportError::Request {
-                url: redact_url(url),
-                message: "request URL has no port".to_owned(),
-            })?;
+            .ok_or_else(|| request_error(url, "request URL has no port"))?;
         let mut last_error = None;
         for ip in &self.resolved_ips {
             let address = SocketAddr::new(*ip, port);
@@ -336,24 +288,19 @@ impl BlockingHttpTransport {
         url: &Url,
         certificate: &CertificateDer<'_>,
     ) -> Result<(), HttpTransportError> {
-        let pin = calculate_spki_pin(certificate.as_ref()).map_err(|error| {
-            HttpTransportError::Request {
-                url: redact_url(url),
-                message: format!("invalid server certificate: {error}"),
-            }
-        })?;
+        let pin = calculate_spki_pin(certificate.as_ref())
+            .map_err(|error| request_error(url, format!("invalid server certificate: {error}")))?;
         match self.pin_store.get(&self.pin_key) {
-            Some(expected) if expected != pin => Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: format!("certificate pin mismatch for {}", self.pin_key),
-            }),
+            Some(expected) if expected != pin => Err(request_error(
+                url,
+                format!("certificate pin mismatch for {}", self.pin_key),
+            )),
             Some(_) => Ok(()),
             None => self
                 .pin_store
                 .set(self.pin_key.clone(), pin)
-                .map_err(|error| HttpTransportError::Request {
-                    url: redact_url(url),
-                    message: format!("failed to record certificate pin: {error}"),
+                .map_err(|error| {
+                    request_error(url, format!("failed to record certificate pin: {error}"))
                 }),
         }
     }
@@ -443,6 +390,13 @@ fn server_name(url: &Url) -> Result<ServerName<'static>, String> {
     }
 }
 
+fn request_error(url: &Url, message: impl Into<String>) -> HttpTransportError {
+    HttpTransportError::Request {
+        url: redact_url(url),
+        message: message.into(),
+    }
+}
+
 fn classify_io_error(error: io::Error, url: &Url, phase: &str) -> HttpTransportError {
     let message = format!("{phase}: {}", error);
     let url = redact_url(url);
@@ -453,12 +407,27 @@ fn classify_io_error(error: io::Error, url: &Url, phase: &str) -> HttpTransportE
     }
 }
 
-fn write_request<S: Write>(
-    stream: &mut S,
+/// Sends one request and reads its bounded response.
+fn exchange<S: Read + Write>(
+    mut stream: S,
     request: &Request,
     url: &Url,
     deadline: Instant,
-) -> io::Result<()> {
+) -> Result<Response, HttpTransportError> {
+    write_request(&mut stream, request, url)
+        .map_err(|error| classify_io_error(error, url, "writing request"))?;
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_response_headers(&mut reader, url, deadline)?;
+    let limit = request.response_limit.min(DEFAULT_RESPONSE_LIMIT);
+    let body = read_response_body(&mut reader, status, &headers, limit, url, deadline)?;
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn write_request<S: Write>(stream: &mut S, request: &Request, url: &Url) -> io::Result<()> {
     let method = match request.method {
         Method::Get => "GET",
         Method::Post => "POST",
@@ -501,9 +470,7 @@ fn write_request<S: Write>(
     if !request.body.is_empty() {
         stream.write_all(&request.body)?;
     }
-    stream.flush()?;
-    let _ = deadline;
-    Ok(())
+    stream.flush()
 }
 
 fn valid_header_name(name: &str) -> bool {
@@ -558,46 +525,6 @@ fn request_target(url: &Url) -> String {
     }
 }
 
-const RESPONSE_READ_BUFFER_SIZE: usize = 8 * 1024;
-
-/// Buffers response reads while retaining bytes read past the current parser token.
-struct BufferedReader<S> {
-    inner: S,
-    buffer: [u8; RESPONSE_READ_BUFFER_SIZE],
-    start: usize,
-    end: usize,
-}
-
-impl<S> BufferedReader<S> {
-    fn new(inner: S) -> Self {
-        Self {
-            inner,
-            buffer: [0; RESPONSE_READ_BUFFER_SIZE],
-            start: 0,
-            end: 0,
-        }
-    }
-}
-
-impl<S: Read> Read for BufferedReader<S> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        if self.start == self.end {
-            self.start = 0;
-            self.end = self.inner.read(&mut self.buffer)?;
-            if self.end == 0 {
-                return Ok(0);
-            }
-        }
-        let count = output.len().min(self.end - self.start);
-        output[..count].copy_from_slice(&self.buffer[self.start..self.start + count]);
-        self.start += count;
-        Ok(count)
-    }
-}
-
 fn read_retry_interrupted<S: Read>(
     stream: &mut S,
     buffer: &mut [u8],
@@ -627,79 +554,59 @@ fn read_response_headers<S: Read>(
     let mut one = [0_u8; 1];
     while !bytes.ends_with(b"\r\n\r\n") {
         if bytes.len() >= 64 * 1024 {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response headers exceed 64 KiB".to_owned(),
-            });
+            return Err(request_error(url, "response headers exceed 64 KiB"));
         }
         let count = read_retry_interrupted(stream, &mut one, deadline)
             .map_err(|error| classify_io_error(error, url, "reading response headers"))?;
         if count == 0 {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "unexpected EOF while reading response headers".to_owned(),
-            });
+            return Err(request_error(
+                url,
+                "unexpected EOF while reading response headers",
+            ));
         }
         bytes.push(one[0]);
         if Instant::now() >= deadline {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response header timeout".to_owned(),
-            });
+            return Err(request_error(url, "response header timeout"));
         }
     }
-    let text = std::str::from_utf8(&bytes[..bytes.len() - 4]).map_err(|error| {
-        HttpTransportError::Request {
-            url: redact_url(url),
-            message: format!("response headers are not UTF-8: {error}"),
-        }
-    })?;
+    let text = std::str::from_utf8(&bytes[..bytes.len() - 4])
+        .map_err(|error| request_error(url, format!("response headers are not UTF-8: {error}")))?;
     let mut lines = text.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| HttpTransportError::Request {
-        url: redact_url(url),
-        message: "response is missing a status line".to_owned(),
-    })?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| request_error(url, "response is missing a status line"))?;
     let mut status_parts = status_line.split_whitespace();
     let version = status_parts.next().unwrap_or_default();
     let status = status_parts
         .next()
-        .ok_or_else(|| HttpTransportError::Request {
-            url: redact_url(url),
-            message: "response status line is malformed".to_owned(),
-        })?
+        .ok_or_else(|| request_error(url, "response status line is malformed"))?
         .parse::<u16>()
-        .map_err(|error| HttpTransportError::Request {
-            url: redact_url(url),
-            message: format!("response status is malformed: {error}"),
-        })?;
+        .map_err(|error| request_error(url, format!("response status is malformed: {error}")))?;
     if version != "HTTP/1.0" && version != "HTTP/1.1" {
-        return Err(HttpTransportError::Request {
-            url: redact_url(url),
-            message: format!("unsupported HTTP response version {version:?}"),
-        });
+        return Err(request_error(
+            url,
+            format!("unsupported HTTP response version {version:?}"),
+        ));
     }
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for line in lines {
         let (name, value) = line
             .split_once(':')
-            .ok_or_else(|| HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response header is malformed".to_owned(),
-            })?;
+            .ok_or_else(|| request_error(url, "response header is malformed"))?;
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
         if !valid_header_name(&name) || !valid_header_value(value) {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response header name or value is invalid".to_owned(),
-            });
+            return Err(request_error(
+                url,
+                "response header name or value is invalid",
+            ));
         }
         if let Some(existing) = headers.get_mut(&name) {
             if matches!(name.as_str(), "content-length" | "transfer-encoding") {
-                return Err(HttpTransportError::Request {
-                    url: redact_url(url),
-                    message: format!("response contains duplicate {name} header"),
-                });
+                return Err(request_error(
+                    url,
+                    format!("response contains duplicate {name} header"),
+                ));
             }
             existing.push_str(", ");
             existing.push_str(value);
@@ -721,27 +628,24 @@ fn read_response_body<S: Read>(
     if status == 204 || status == 304 {
         return Ok(Vec::new());
     }
-    let content_length = header_value(headers, "content-length");
-    let transfer_encoding = header_value(headers, "transfer-encoding");
+    let content_length = headers.get("content-length");
+    let transfer_encoding = headers.get("transfer-encoding");
     if content_length.is_some() && transfer_encoding.is_some() {
-        return Err(HttpTransportError::Request {
-            url: redact_url(url),
-            message: "response has both Content-Length and Transfer-Encoding".to_owned(),
-        });
+        return Err(request_error(
+            url,
+            "response has both Content-Length and Transfer-Encoding",
+        ));
     }
     if transfer_encoding.is_some_and(|value| !value.eq_ignore_ascii_case("chunked")) {
-        return Err(HttpTransportError::Request {
-            url: redact_url(url),
-            message: "unsupported response transfer encoding".to_owned(),
-        });
+        return Err(request_error(url, "unsupported response transfer encoding"));
     }
     if let Some(length) = content_length {
-        let length = length
-            .parse::<usize>()
-            .map_err(|error| HttpTransportError::Request {
-                url: redact_url(url),
-                message: format!("response Content-Length is malformed: {error}"),
-            })?;
+        let length = length.parse::<usize>().map_err(|error| {
+            request_error(
+                url,
+                format!("response Content-Length is malformed: {error}"),
+            )
+        })?;
         let mut body = vec![0_u8; length.min(limit)];
         read_exact_deadline(stream, &mut body, url, deadline)?;
         return Ok(body);
@@ -749,16 +653,16 @@ fn read_response_body<S: Read>(
     if transfer_encoding.is_some() {
         return read_chunked_body(stream, limit, url, deadline);
     }
-    let connection_close = header_value(headers, "connection").is_some_and(|value| {
+    let connection_close = headers.get("connection").is_some_and(|value| {
         value
             .split(',')
             .any(|item| item.trim().eq_ignore_ascii_case("close"))
     });
     if !connection_close {
-        return Err(HttpTransportError::Request {
-            url: redact_url(url),
-            message: "response body has no framing or connection close".to_owned(),
-        });
+        return Err(request_error(
+            url,
+            "response body has no framing or connection close",
+        ));
     }
     let mut body = Vec::with_capacity(limit);
     let mut buffer = [0_u8; 8192];
@@ -771,10 +675,7 @@ fn read_response_body<S: Read>(
             Err(error) => return Err(classify_io_error(error, url, "reading response body")),
         }
         if Instant::now() >= deadline {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response body timeout".to_owned(),
-            });
+            return Err(request_error(url, "response body timeout"));
         }
     }
     Ok(body)
@@ -796,11 +697,8 @@ fn read_chunked_body<S: Read>(
             .trim()
             .strip_prefix("0x")
             .unwrap_or_else(|| line.split(';').next().unwrap_or_default().trim());
-        let size =
-            usize::from_str_radix(size, 16).map_err(|error| HttpTransportError::Request {
-                url: redact_url(url),
-                message: format!("chunk size is malformed: {error}"),
-            })?;
+        let size = usize::from_str_radix(size, 16)
+            .map_err(|error| request_error(url, format!("chunk size is malformed: {error}")))?;
         if size == 0 {
             loop {
                 if read_line(stream, url, deadline)?.is_empty() {
@@ -817,10 +715,7 @@ fn read_chunked_body<S: Read>(
         }
         let terminator = read_line(stream, url, deadline)?;
         if !terminator.is_empty() {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "chunk terminator is malformed".to_owned(),
-            });
+            return Err(request_error(url, "chunk terminator is malformed"));
         }
     }
 }
@@ -838,17 +733,13 @@ fn read_line<S: Read>(
             if bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
-            return String::from_utf8(bytes).map_err(|error| HttpTransportError::Request {
-                url: redact_url(url),
-                message: format!("response line is not UTF-8: {error}"),
+            return String::from_utf8(bytes).map_err(|error| {
+                request_error(url, format!("response line is not UTF-8: {error}"))
             });
         }
         bytes.push(one[0]);
         if bytes.len() > 64 * 1024 {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response line exceeds 64 KiB".to_owned(),
-            });
+            return Err(request_error(url, "response line exceeds 64 KiB"));
         }
     }
 }
@@ -863,35 +754,25 @@ fn read_exact_deadline<S: Read>(
     while offset < buffer.len() {
         match read_retry_interrupted(stream, &mut buffer[offset..], deadline) {
             Ok(0) => {
-                return Err(HttpTransportError::Request {
-                    url: redact_url(url),
-                    message: "unexpected EOF while reading response body".to_owned(),
-                });
+                return Err(request_error(
+                    url,
+                    "unexpected EOF while reading response body",
+                ));
             }
             Ok(count) => offset += count,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(HttpTransportError::Request {
-                    url: redact_url(url),
-                    message: "unexpected EOF while reading response body".to_owned(),
-                });
+                return Err(request_error(
+                    url,
+                    "unexpected EOF while reading response body",
+                ));
             }
             Err(error) => return Err(classify_io_error(error, url, "reading response body")),
         }
         if Instant::now() >= deadline {
-            return Err(HttpTransportError::Request {
-                url: redact_url(url),
-                message: "response body timeout".to_owned(),
-            });
+            return Err(request_error(url, "response body timeout"));
         }
     }
     Ok(())
-}
-
-fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 fn validate_origin(origin: &Url) -> Result<(), HttpTransportError> {
@@ -1198,7 +1079,7 @@ mod tests {
                 response_limit: 1024,
             };
             let mut wire = Vec::new();
-            assert!(write_request(&mut wire, &request, &url, Instant::now()).is_err());
+            assert!(write_request(&mut wire, &request, &url).is_err());
             assert!(wire.is_empty());
         }
     }
@@ -1310,7 +1191,7 @@ mod tests {
             input: io::Cursor::new(wire.clone()),
             reads: reads.clone(),
         };
-        let mut buffered = BufferedReader::new(reader);
+        let mut buffered = BufReader::new(reader);
         let deadline = Instant::now() + Duration::from_secs(1);
         let (status, headers) = read_response_headers(&mut buffered, &url, deadline).unwrap();
         let body =

@@ -19,7 +19,6 @@ md-5 = "0.11.0"
 pbkdf2 = "0.13.0"
 quick-xml = { version = "0.42.0", features = ["serialize"] }
 rcgen = "0.14.10"
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "rustls-no-provider"] }
 roxmltree = "0.21.1"
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,6 +26,7 @@ serde_json = "1.0.151"
 sha2 = "0.11.0"
 symfritz-core = { path = "crates/symfritz-core", version = "=0.0.0" }
 toml = "1.1.5"
+ureq = { version = "3.6.1", default-features = false, features = ["platform-verifier", "rustls-no-provider"] }
 url = "2.5.8"
 x509-parser = "0.18.1"
 proptest = "1.6.0"

@@ -106,12 +106,19 @@ pub(super) fn execute(command: FirmwareCommand, format: OutputFormat) -> Result<
     } else {
         format
     };
-    output::write(&mut io::stdout(), &payload, render_format)
-        .map_err(|e| HandlerError::operation(e.to_string()))?;
+    print_structured(&payload, render_format)?;
     if incomplete {
         // Preserve the outcome document even on failure; do not append a second
         // JSON error document or imply a safe retry of an uncertain mutation.
-        return Err(HandlerError { message: "firmware outcome is incomplete; inspect outcome and detail; do not retry install automatically".into(), exit_code: if cancelled() { EXIT_CANCEL } else { EXIT_OPERATION }, kind: "firmware_incomplete".into(), hint: None, status: false, service: String::new(), action: String::new(), raw: String::new() });
+        return Err(HandlerError::new(
+            if cancelled() {
+                EXIT_CANCEL
+            } else {
+                EXIT_OPERATION
+            },
+            "firmware_incomplete",
+            "firmware outcome is incomplete; inspect outcome and detail; do not retry install automatically",
+        ));
     }
     Ok(())
 }

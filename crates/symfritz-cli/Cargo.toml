@@ -19,12 +19,11 @@ getrandom.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest.workspace = true
-rustls.workspace = true
 symfritz-aha = { path = "../symfritz-aha", version = "=0.0.0" }
 symfritz-core.workspace = true
 symfritz-mcp = { path = "../symfritz-mcp", version = "=0.0.0" }
 symfritz-tr064 = { path = "../symfritz-tr064", version = "=0.0.0" }
+ureq.workspace = true
 url.workspace = true
 
 [dev-dependencies]

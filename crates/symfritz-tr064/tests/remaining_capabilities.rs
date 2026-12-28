@@ -1,10 +1,6 @@
 #![deny(unsafe_code)]
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fs,
-    path::PathBuf,
-};
+use std::{collections::VecDeque, fs, path::PathBuf};
 
 use serde_json::Value;
 use symfritz_tr064::{
@@ -378,11 +374,6 @@ fn public_service_constructors_cover_all_remaining_raw_capabilities() {
         assert!(service.service_type.contains(name));
         assert_eq!(service.control_url, control_url);
     }
-}
-
-#[allow(dead_code)]
-fn _empty_args() -> BTreeMap<String, String> {
-    BTreeMap::new()
 }
 
 fn tr64desc(wlan_indices: &[usize]) -> Response {

@@ -606,17 +606,12 @@ pub struct Call {
     pub duration: i64,
 }
 
-#[allow(dead_code)]
 pub const CALL_ALL: i32 = 0;
-#[allow(dead_code)]
 pub const CALL_INCOMING: i32 = 1;
-#[allow(dead_code)]
 pub const CALL_MISSED: i32 = 2;
-#[allow(dead_code)]
 pub const CALL_OUTGOING: i32 = 3;
 /// An incoming call that is still active.
 pub const CALL_ACTIVE_INCOMING: i32 = 9;
-#[allow(dead_code)]
 pub const CALL_REJECTED: i32 = 10;
 /// An outgoing call that is still active.
 pub const CALL_ACTIVE_OUTGOING: i32 = 11;
@@ -1168,9 +1163,6 @@ impl Host {
     }
 }
 
-/// Compatibility alias retaining the Go acronym spelling.
-pub type WLANHost = Host;
-
 fn parse_host_list(xml: &[u8]) -> Result<Vec<Host>, String> {
     let input = str::from_utf8(xml).map_err(|error| error.to_string())?;
     let document = Document::parse(input).map_err(|error| error.to_string())?;
@@ -1241,9 +1233,6 @@ pub struct WlanClient {
     pub speed: String,
     pub authorized: bool,
 }
-
-/// Compatibility alias retaining the Go acronym spelling.
-pub type WLANClient = WlanClient;
 
 /// Parsed mesh topology.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1466,17 +1455,11 @@ pub fn parse_linux_default_gateway(output: &str) -> Option<IpAddr> {
         .and_then(|pair| pair[1].parse().ok())
 }
 
-/// Probe a TR-064 description through the injected transport.
-pub fn probe_tr064<T: Transport>(
-    transport: &mut T,
-    ip: IpAddr,
-    port: u16,
-    _insecure_tls: bool,
-) -> bool {
-    let scheme = if port == 49443 { "https" } else { "http" };
+/// Probe a TR-064 description at `origin` through the injected transport.
+pub fn probe_tr064<T: Transport>(transport: &mut T, origin: &url::Url) -> bool {
     let request = Request {
         method: Method::Get,
-        url: format!("{scheme}://{ip}:{port}/tr64desc.xml"),
+        url: format!("{origin}tr64desc.xml"),
         headers: BTreeMap::new(),
         body: Vec::new(),
         response_limit: 4096,

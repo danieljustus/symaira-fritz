@@ -317,9 +317,7 @@ fn advertised_service_probe_uses_protocol_scheme_and_response_signature() {
     }]);
     assert!(probe_tr064(
         &mut transport,
-        "192.168.188.1".parse().unwrap(),
-        49443,
-        true
+        &"https://192.168.188.1:49443".parse().unwrap()
     ));
     assert_eq!(
         transport.requests[0].url,
@@ -334,9 +332,7 @@ fn advertised_service_probe_uses_protocol_scheme_and_response_signature() {
     }]);
     assert!(probe_tr064(
         &mut transport,
-        "192.168.188.2".parse().unwrap(),
-        49000,
-        false
+        &"http://192.168.188.2:49000".parse().unwrap()
     ));
     assert_eq!(
         transport.requests[0].url,
@@ -350,9 +346,7 @@ fn advertised_service_probe_uses_protocol_scheme_and_response_signature() {
     }]);
     assert!(!probe_tr064(
         &mut transport,
-        "192.168.188.3".parse().unwrap(),
-        49000,
-        false
+        &"http://192.168.188.3:49000".parse().unwrap()
     ));
 }
 

@@ -36,6 +36,5 @@ pub(super) fn execute(args: DnsArgs, format: OutputFormat) -> Result<(), Handler
     } else {
         format
     };
-    output::write(&mut io::stdout(), &report, format)
-        .map_err(|error| HandlerError::operation(error.to_string()))
+    print_structured(&report, format)
 }

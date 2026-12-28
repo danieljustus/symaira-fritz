@@ -9,7 +9,7 @@ use std::{
 use serde::Deserialize;
 use symfritz_tr064::{
     Client, CnonceSource, DiagnoseOptions, MAX_TABLE_ENTRIES, Method, PortProbe, Request, Response,
-    Service, Transport, TransportError, WlanClient,
+    Transport, TransportError, WlanClient,
 };
 
 #[derive(Default)]
@@ -336,11 +336,6 @@ fn diagnosis_keeps_port_order_and_optional_failures_are_warnings() {
     let json = serde_json::to_value(&diagnosis).unwrap();
     assert_eq!(json["ref"], "127.0.0.1");
     assert!(json.get("reference").is_none());
-}
-
-#[allow(dead_code)]
-fn _service_type_is_stable(service: &Service) -> (&str, &str) {
-    (&service.service_type, &service.control_url)
 }
 
 #[test]
