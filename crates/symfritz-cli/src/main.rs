@@ -1874,6 +1874,15 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
+/// Strips what does not belong to a typed line. A password keeps its spaces.
+fn typed_text(line: &str, password: bool) -> &str {
+    if password {
+        line.trim_end_matches(['\r', '\n'])
+    } else {
+        line.trim()
+    }
+}
+
 /// Read one line from the terminal; `hidden` turns the echo off.
 fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
     eprint!("{prompt}");
@@ -1914,7 +1923,7 @@ fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
             eprintln!();
         }
         read_result.map_err(|error| HandlerError::operation(format!("reading input: {error}")))?;
-        Ok(value.trim().to_owned())
+        Ok(typed_text(&value, hidden).to_owned())
     }
     #[cfg(not(unix))]
     {
@@ -2663,6 +2672,12 @@ mod tests {
             assert!(error.contains("symvault unlock"), "{error}");
             assert!(error.contains("SYMFRITZ_PASSWORD"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_typed_password_keeps_its_spaces() {
+        assert_eq!(super::typed_text(" pass word \r\n", true), " pass word ");
+        assert_eq!(super::typed_text(" admin \n", false), "admin");
     }
 
     #[test]
