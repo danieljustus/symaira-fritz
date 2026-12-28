@@ -901,6 +901,10 @@ fn handle_tool_call<C: Capabilities + 'static>(
     }
 }
 
+/// Ports one `diagnose` call may probe. Unbounded lists would turn the tool into
+/// a port scanner and block every other tool until the scan ends.
+const MAX_DIAGNOSE_PORTS: usize = 32;
+
 fn dispatch_tool<C: Capabilities + 'static>(
     capabilities: &Arc<Mutex<C>>,
     name: &str,
@@ -976,6 +980,12 @@ fn dispatch_tool<C: Capabilities + 'static>(
                     .collect::<Result<Vec<_>, _>>()?,
                 Some(_) => return Err("invalid ports".to_owned()),
             };
+            if ports.len() > MAX_DIAGNOSE_PORTS {
+                return Err(format!(
+                    "at most {MAX_DIAGNOSE_PORTS} ports per call, got {}",
+                    ports.len()
+                ));
+            }
             capabilities.diagnose(host, &ports)
         }
         "mesh" => capabilities.mesh(),
@@ -1281,6 +1291,28 @@ mod tests {
         let response = body(&output);
         assert_eq!(response["result"]["isError"], true);
         assert!(response["error"].is_null());
+    }
+
+    #[test]
+    fn diagnose_rejects_oversized_port_lists() {
+        for (count, rejected) in [(MAX_DIAGNOSE_PORTS, false), (MAX_DIAGNOSE_PORTS + 1, true)] {
+            let ports: Vec<usize> = (1..=count).collect();
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "diagnose", "arguments": {"host": "nas", "ports": ports}},
+            });
+            let mut output = Vec::new();
+            Server::new("symfritz", "dev", Fake)
+                .serve_io(Cursor::new(framed(&request.to_string())), &mut output)
+                .unwrap();
+            assert_eq!(
+                body(&output)["result"]["isError"],
+                rejected,
+                "{count} ports"
+            );
+        }
     }
 
     #[test]

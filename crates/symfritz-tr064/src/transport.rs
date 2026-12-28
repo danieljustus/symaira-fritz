@@ -264,7 +264,7 @@ impl BlockingHttpTransport {
             Some(idle) => (idle.connection, idle.served),
             None => (BufReader::new(self.open(url, deadline)?), 0),
         };
-        limit_socket(connection.get_ref().socket(), url, deadline)?;
+        connection.get_mut().socket_mut().deadline = deadline;
         let (response, reusable) = exchange(&mut connection, request, url, deadline)?;
         if reusable {
             self.idle = Some(IdleConnection {
@@ -300,7 +300,11 @@ impl BlockingHttpTransport {
         Ok(Connection::Tls(Box::new(tls)))
     }
 
-    fn connect(&mut self, url: &Url, deadline: Instant) -> Result<TcpStream, HttpTransportError> {
+    fn connect(
+        &mut self,
+        url: &Url,
+        deadline: Instant,
+    ) -> Result<DeadlineStream, HttpTransportError> {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| request_error(url, "request URL has no port"))?;
@@ -316,8 +320,7 @@ impl BlockingHttpTransport {
                 Ok(stream) => {
                     // Later connections start with the address that answered.
                     self.resolved_ips.swap(0, index);
-                    limit_socket(&stream, url, deadline)?;
-                    return Ok(stream);
+                    return Ok(DeadlineStream { stream, deadline });
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -419,17 +422,68 @@ impl Transport for BlockingHttpTransport {
     }
 }
 
+/// Gives every socket operation only the time left until the deadline, so a
+/// peer that trickles single bytes cannot stretch a request beyond its budget.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn time_left(&self) -> io::Result<Option<Duration>> {
+        let left = remaining(self.deadline);
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request timeout"));
+        }
+        Ok(Some(left))
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.time_left()?)?;
+        self.stream.read(buffer).map_err(expired)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.time_left()?)?;
+        self.stream.write(buffer).map_err(expired)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// An expired socket timeout reads "would block", which rustls takes for a
+/// handshake that may continue later.
+fn expired(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => io::ErrorKind::TimedOut.into(),
+        _ => error,
+    }
+}
+
 /// A connection to the router.
 enum Connection {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(DeadlineStream),
+    Tls(Box<StreamOwned<ClientConnection, DeadlineStream>>),
 }
 
 impl Connection {
     fn socket(&self) -> &TcpStream {
         match self {
+            Self::Plain(stream) => &stream.stream,
+            Self::Tls(stream) => &stream.sock.stream,
+        }
+    }
+
+    fn socket_mut(&mut self) -> &mut DeadlineStream {
+        match self {
             Self::Plain(stream) => stream,
-            Self::Tls(stream) => &stream.sock,
+            Self::Tls(stream) => &mut stream.sock,
         }
     }
 }
@@ -480,21 +534,6 @@ impl IdleConnection {
             && matches!(socket.peek(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
             && socket.set_nonblocking(false).is_ok()
     }
-}
-
-fn limit_socket(
-    socket: &TcpStream,
-    url: &Url,
-    deadline: Instant,
-) -> Result<(), HttpTransportError> {
-    let left = remaining(deadline);
-    if left.is_zero() {
-        return Err(request_error(url, "request timed out"));
-    }
-    socket
-        .set_read_timeout(Some(left))
-        .and_then(|()| socket.set_write_timeout(Some(left)))
-        .map_err(|error| classify_io_error(error, url, "setting socket timeout"))
 }
 
 fn remaining(deadline: Instant) -> Duration {

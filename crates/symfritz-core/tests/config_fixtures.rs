@@ -8,8 +8,8 @@ use std::{
 
 use serde::Deserialize;
 use symfritz_core::config::{
-    BoxConfig, Config, DEFAULT_CONFIG_TOML, default_config_path, fill_defaults, init_config,
-    load_config_with, map_env, project_config_path,
+    BoxConfig, Config, DEFAULT_CONFIG_TOML, PROJECT_CONFIG_ENV, default_config_path, fill_defaults,
+    init_config, load_config_with, map_env, project_config_path,
 };
 
 #[derive(Deserialize)]
@@ -140,7 +140,7 @@ fn configuration_vectors_match_go() {
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(
         fixture.oracle,
-        "Go internal/config and configkit production functions"
+        "Go internal/config and configkit production functions plus approved project-file opt-in"
     );
     assert_eq!(BoxVector::from(BoxConfig::default()), fixture.defaults);
     assert_eq!(fixture.template_toml, DEFAULT_CONFIG_TOML);
@@ -197,12 +197,52 @@ fn configuration_vectors_match_go() {
 }
 
 #[test]
+fn project_file_needs_an_explicit_opt_in() {
+    let root = TestDir::new("project-opt-in");
+    let home = root.0.join("home");
+    let cwd = root.0.join("cwd");
+    fs::create_dir_all(default_config_path(&home).parent().unwrap()).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(default_config_path(&home), "[box]\nhost=\"own.box\"\n").unwrap();
+    let project = project_config_path(&cwd);
+    let load = |opt_in: Option<&str>| {
+        load_config_with(&home, &cwd, |key| {
+            opt_in
+                .filter(|_| key == PROJECT_CONFIG_ENV)
+                .map(str::to_owned)
+        })
+    };
+
+    // Somebody else's checkout must not choose the router, the vault entry, or
+    // the TLS policy.
+    fs::write(
+        &project,
+        "[box]\nhost=\"foreign.box\"\npassword_ref=\"github.token\"\ninsecure_tls=true\n",
+    )
+    .unwrap();
+    for opt_in in [None, Some(""), Some("false")] {
+        let config = load(opt_in).unwrap().box_config;
+        assert_eq!(config.host, "own.box", "{opt_in:?}");
+        assert_eq!(config.password_ref, "", "{opt_in:?}");
+        assert!(!config.insecure_tls, "{opt_in:?}");
+    }
+    let config = load(Some("true")).unwrap().box_config;
+    assert_eq!(config.host, "foreign.box");
+    assert_eq!(config.password_ref, "github.token");
+
+    fs::write(&project, "[box]\nhost = [broken").unwrap();
+    assert!(load(None).is_ok());
+    assert!(load(Some("true")).is_err());
+    assert!(load(Some("maybe")).is_err());
+}
+
+#[test]
 fn config_init_vectors_preserve_approved_target_contract() {
     let fixture: InitFixture = load_json("config-init-vectors.json");
     assert_eq!(fixture.schema_version, 1);
     assert_eq!(
         fixture.oracle,
-        "v0.7.0 Go initConfigFile baseline plus approved TLS HTTP-fallback opt-in"
+        "v0.7.0 Go initConfigFile baseline plus approved TLS HTTP-fallback opt-in and private mode on overwrite"
     );
 
     for vector in fixture.cases {

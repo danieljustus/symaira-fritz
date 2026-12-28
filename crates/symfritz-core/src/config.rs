@@ -235,6 +235,9 @@ pub fn default_config_path(home: &Path) -> PathBuf {
     home.join(".config").join("symfritz").join("config.toml")
 }
 
+/// Set to `true` to also read `.symfritz.toml` from the working directory.
+pub const PROJECT_CONFIG_ENV: &str = "SYMFRITZ_PROJECT_CONFIG";
+
 #[must_use]
 pub fn project_config_path(cwd: &Path) -> PathBuf {
     cwd.join(".symfritz.toml")
@@ -297,23 +300,28 @@ pub fn fill_defaults(path: &Path, updates: &[(&str, &str, String)]) -> Result<bo
 
 #[cfg(unix)]
 fn write_config(path: &Path) -> Result<(), ConfigError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(DEFAULT_CONFIG_TOML.as_bytes())
-        .map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+    // `mode` only applies to a new file. An existing one is made private before
+    // its content is replaced, so a failure leaves the old content alone.
+    let write = || {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_len(0)?;
+        file.write_all(DEFAULT_CONFIG_TOML.as_bytes())
+    };
+    write().map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 #[cfg(not(unix))]
@@ -344,14 +352,24 @@ struct RawBoxConfig {
     timeout_seconds: Option<i64>,
 }
 
-/// Load defaults, global TOML, project TOML and environment in precedence order.
+/// Load defaults, global TOML, opted-in project TOML and environment in precedence order.
 pub fn load_config_with<E>(home: &Path, cwd: &Path, get_env: E) -> Result<Config, ConfigError>
 where
     E: Fn(&str) -> Option<String>,
 {
     let mut config = Config::default();
     merge_file(&mut config, &default_config_path(home))?;
-    merge_file(&mut config, &project_config_path(cwd))?;
+    // The working directory may be somebody else's checkout. Its file could send
+    // the login to another host or pick any vault entry, so it needs consent.
+    let mut use_project_file = false;
+    apply_bool(
+        &mut use_project_file,
+        PROJECT_CONFIG_ENV,
+        get_env(PROJECT_CONFIG_ENV),
+    )?;
+    if use_project_file {
+        merge_file(&mut config, &project_config_path(cwd))?;
+    }
     apply_env(&mut config, get_env)?;
     Ok(config)
 }

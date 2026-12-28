@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{Client, ClientError, Service};
+use crate::{Client, ClientError, MAX_TABLE_ENTRIES, Service, capabilities::is_refused};
 
 /// The fixed TR-064 service used by FRITZ!OS Homeauto.
 pub fn homeauto_service() -> Service {
@@ -63,17 +63,16 @@ impl HomeautoDevice {
 }
 
 impl<T: crate::Transport, C: crate::CnonceSource> Client<T, C> {
-    /// Enumerate Homeauto devices until the first TR-064 error.
-    ///
-    /// Go's current contract treats every call error as end-of-list and returns
-    /// the devices accumulated so far without surfacing that error.
+    /// Enumerate Homeauto devices until the box refuses the next index. A lost
+    /// connection, a rejected login, or an unreadable answer is an error, not
+    /// the end of the list.
     pub fn homeauto_devices(&mut self) -> Result<Vec<HomeautoDevice>, ClientError> {
         let mut devices = Vec::new();
-        for index in 0.. {
+        for index in 0..=MAX_TABLE_ENTRIES {
             let arguments = BTreeMap::from([(String::from("NewIndex"), index.to_string())]);
             let result = match self.call(&homeauto_service(), "GetGenericDeviceInfos", &arguments) {
-                Ok(result) => result,
-                Err(_) => break,
+                Err(error) if is_refused(&error) => return Ok(devices),
+                result => result?,
             };
             let function_bit_mask = result
                 .get("NewFunctionBitMask")
@@ -90,7 +89,9 @@ impl<T: crate::Transport, C: crate::CnonceSource> Client<T, C> {
                     .unwrap_or_default(),
             });
         }
-        Ok(devices)
+        Err(ClientError::TableEnumeration(format!(
+            "tr064: smart-home list exceeds the accepted limit of {MAX_TABLE_ENTRIES} entries"
+        )))
     }
 
     /// Set one Homeauto actor's switch state to the exact Go `ON`/`OFF` value.

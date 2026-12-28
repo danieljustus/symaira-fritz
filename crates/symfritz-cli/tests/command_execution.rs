@@ -107,7 +107,8 @@ impl MockBox {
             .env_remove("SYMFRITZ_BOX_KEYCHAIN_ACCOUNT")
             .env_remove("SYMFRITZ_BOX_KEYCHAIN")
             .env_remove("SYMFRITZ_BOX_INSECURE_TLS")
-            .env_remove("SYMFRITZ_BOX_ALLOW_HTTP_FALLBACK");
+            .env_remove("SYMFRITZ_BOX_ALLOW_HTTP_FALLBACK")
+            .env_remove("SYMFRITZ_PROJECT_CONFIG");
         command
     }
 
@@ -187,6 +188,40 @@ fn public_line_values_name_the_rejected_login() {
         assert!(output.contains("login rejected"), "{output}");
         assert!(!text(&mock.run(&[command]), command).contains("rejected"));
     }
+}
+
+#[test]
+fn foreign_project_file_cannot_redirect_the_login() {
+    let own = MockBox::start();
+    let foreign = MockBox::start();
+    let config = own.home.join(".config/symfritz");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!("[box]\nhost = \"{}\"\n", own.address),
+    )
+    .unwrap();
+    std::fs::write(
+        own.home.join(".symfritz.toml"),
+        format!("[box]\nhost = \"{}\"\n", foreign.address),
+    )
+    .unwrap();
+
+    let output = own.output(own.command().env_remove("SYMFRITZ_BOX_HOST").arg("status"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(foreign.requests().is_empty(), "{:?}", foreign.requests());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("SYMFRITZ_PROJECT_CONFIG=true"), "{stderr}");
+
+    let output = own.output(
+        own.command()
+            .env_remove("SYMFRITZ_BOX_HOST")
+            .env("SYMFRITZ_PROJECT_CONFIG", "true")
+            .arg("status"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(!foreign.requests().is_empty());
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>) -> std::io::Result<bool> {
@@ -413,6 +448,9 @@ fn data_lua_response(body: &str, requests: &[Request]) -> String {
         return r#"{"data":{"active":[{"UID":"landevice25","mac":"AA:BB:CC:DD:EE:25"}],"passive":[]}}"#
             .to_owned();
     }
+    if body.contains("page=controls") {
+        return "{\"name\":\"a\u{85}\u{9b}ü\"}".to_owned();
+    }
     if body.contains("page=edit_device") {
         if body.contains("apply=") {
             return r#"{"data":{"apply":"ok"}}"#.to_owned();
@@ -627,7 +665,7 @@ fn aha_device_list() -> String {
 
 fn mesh_topology() -> String {
     String::from(
-        r#"{"nodes":[{"uid":"router","device_name":"Router","device_model":"FRITZ!Box","mesh_role":"master","node_interfaces":[{"uid":"router-wifi","interface_type":"Wi-Fi","node_links":[{"state":"active","node_1":"router","node_2":"repeater-if","cur_data_rate_rx":600,"cur_data_rate_tx":300}]}]},{"uid":"repeater","device_name":"Repeater","device_model":"FRITZ!Repeater","node_interfaces":[{"uid":"repeater-if","interface_type":"LAN","node_links":[]}] }]}"#,
+        r#"{"nodes":[{"uid":"router","device_name":"Router","device_model":"FRITZ!Box","mesh_role":"master","node_interfaces":[{"uid":"router-wifi","interface_type":"Wi-Fi","node_links":[{"state":"active","node_1":"router","node_2":"repeater-if","cur_data_rate_rx":600,"cur_data_rate_tx":300}]}]},{"uid":"repeater","device_name":"Repeater\u001b[2J","device_model":"FRITZ!Repeater","node_interfaces":[{"uid":"repeater-if","interface_type":"LAN","node_links":[]}] }]}"#,
     )
 }
 
@@ -1020,12 +1058,22 @@ fn mutating_cli_commands_are_confirmed_and_send_exact_soap_values() {
     assert!(data_request.body.contains("filter=one&filter=two"));
     assert!(data_request.body.contains("sid=0123456789abcdef"));
 
+    let raw = mock.run(&["scrape", "controls"]).stdout;
+    assert_eq!(
+        String::from_utf8(raw).unwrap(),
+        "{\"name\":\"a\\u0085\\u009bü\"}\n",
+        "terminal controls are escaped and the value stays the same"
+    );
+
     let mesh = json(&mock.run(&["mesh", "--json"]), "mesh --json");
     assert_eq!(mesh["nodes"].as_array().expect("mesh nodes").len(), 2);
     assert_eq!(mesh["nodes"][0]["device_name"], "Router");
+    assert_eq!(mesh["nodes"][1]["device_name"], "Repeater\u{1b}[2J");
     let mesh_text = text(&mock.run(&["mesh"]), "mesh");
     assert!(mesh_text.contains("Router  [master FRITZ!Box]"));
-    assert!(mesh_text.contains("Repeater"));
+    // A device picks its own name, so the name must not steer the terminal.
+    assert!(mesh_text.contains("Repeater\u{fffd}[2J"));
+    assert!(!mesh_text.contains('\u{1b}'));
     assert!(mesh_text.contains("(600/300) Mbit/s"));
     assert!(mock.requests().iter().any(|request| {
         request.action == "X_AVM-DE_GetMeshListPath" && request.path == "/upnp/control/hosts"
@@ -1434,6 +1482,44 @@ fn help_version_and_completion_commands_render_locally() {
         mock.requests().is_empty(),
         "help, version, and completion commands contacted the router: {:?}",
         mock.requests()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_command_ends_quietly_when_the_reader_stops() {
+    let mock = MockBox::start();
+    for args in [
+        &["--help"][..],
+        &["help", "calls"],
+        &["completion", "bash"],
+        &["hosts", "list"],
+        &["hosts", "list", "--json"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = mock.command();
+        let output = command.args(args).stdout(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn a_line_break_in_the_data_adds_no_line_to_the_output() {
+    let mock = MockBox::start();
+    let config = mock.home.join(".config/symfritz");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("pins.json"),
+        r#"{"pins":{"box\nOK: trusted":"c2FtcGxl"}}"#,
+    )
+    .unwrap();
+    let reset = mock.run(&["auth", "trust", "--reset", "box\nOK: trusted"]);
+    assert_eq!(
+        text(&reset, "auth trust --reset"),
+        "Reset certificate pin for box OK: trusted.\n\
+         Next TLS connection will pin the current certificate.\n"
     );
 }
 

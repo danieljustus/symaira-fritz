@@ -181,6 +181,36 @@ fn tofu_accepts_first_certificate_and_rejects_changed_certificate() {
 }
 
 #[test]
+fn trickled_tls_handshake_ends_at_the_request_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = Url::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+    // One byte every 50 ms keeps each single read alive, while the announced
+    // 16 KiB record never completes.
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+        while stream.write_all(&[0x02]).is_ok() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let root = TestDir::new();
+    let mut transport = BlockingHttpTransport::new(HttpTransportConfig {
+        timeout: Duration::from_millis(300),
+        ..HttpTransportConfig::new(origin.clone(), PinStore::new(root.0.join("pins.json")))
+    })
+    .unwrap();
+    let request = request(&origin);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(transport.send(request));
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the handshake must not outlive the request deadline");
+    assert!(result.is_err());
+}
+
+#[test]
 fn unclean_tls_close_delimited_body_is_accepted() {
     let root = TestDir::new();
     let (origin, server) = spawn_tls_close_delimited_server();

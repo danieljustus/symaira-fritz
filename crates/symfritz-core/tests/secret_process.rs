@@ -152,6 +152,16 @@ fn isolated_backend_probe() {
                         KeychainCommand::set_stdin_payload("test-service", account, VALUE)
                     );
                 }
+                // `security -i` runs one command per line, so a line break in
+                // the account would start a second command.
+                fs::remove_file(&input).unwrap();
+                for account in ["x\"\ndelete-keychain login.keychain-db", "x\ry", "x\0y"] {
+                    let error =
+                        symfritz_core::secret::keychain_set("test-service", Some(account), VALUE)
+                            .unwrap_err();
+                    assert!(matches!(error, SecretError::Keychain(_)), "{account:?}");
+                    assert!(!input.exists(), "security ran for {account:?}");
+                }
             }
         }
         "empty" => {

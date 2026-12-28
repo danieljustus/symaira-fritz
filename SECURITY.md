@@ -13,9 +13,14 @@ opening a public issue. You will get an acknowledgement within a few days.
   in the macOS Keychain or symvault and verifies it before saving. The
   resolution order is `SYMFRITZ_PASSWORD` env → symvault (`password_ref`) →
   Keychain (`keychain = true`) → plaintext `password` in config. The plaintext
-  option is the least secure and only for convenience; the config file is
-  written `0600`. symvault and the Keychain are accessed via their CLIs, and
-  secrets are passed to them over stdin (not argv) where possible.
+  option is the least secure and only for convenience; `config init` leaves the
+  config file `0600`, also when `--force` replaces an existing one. symvault and
+  the Keychain are accessed via their CLIs, and secrets are passed to them over
+  stdin (not argv) where possible.
+- **Untrusted directories**: `.symfritz.toml` in the working directory is ignored
+  unless `SYMFRITZ_PROJECT_CONFIG=true` is set.
+- **Router discovery**: `diagnose router` sends the login only to the configured
+  box. Any other router it finds is checked without credentials.
 - **Least privilege**: use a dedicated FRITZ!Box user limited to the permissions
   you need, not the admin account.
 - **TLS**: `use_tls = true` is enabled by default, securing TR-064 (port 49443)

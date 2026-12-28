@@ -581,6 +581,15 @@ pub fn keychain_set(service: &str, account: Option<&str>, value: &str) -> Result
 
     #[cfg(target_os = "macos")]
     {
+        // `security -i` runs one command per line, so a line break in a name
+        // would end this command and start another one.
+        if service.contains(char::is_control)
+            || account.is_some_and(|name| name.contains(char::is_control))
+        {
+            return Err(SecretError::Keychain(
+                "keychain service and account must not contain control characters".to_owned(),
+            ));
+        }
         let args = KeychainCommand::set_args();
         let payload = KeychainCommand::set_stdin_payload(service, account, value);
         let output = run_command(

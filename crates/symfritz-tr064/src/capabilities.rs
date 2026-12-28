@@ -1128,6 +1128,15 @@ fn is_final(error: &ClientError) -> bool {
     }
 }
 
+/// Reports whether the box answered, but refused this one request.
+pub(crate) fn is_refused(error: &ClientError) -> bool {
+    match error {
+        ClientError::Call { source, .. } => is_refused(source),
+        ClientError::SoapFault { .. } => !is_unauthorized(error),
+        _ => false,
+    }
+}
+
 /// Skips a row the box refuses, because tables change while they are read. A
 /// lost connection or a rejected login must not end in a shorter list.
 fn optional_row<T>(row: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
@@ -1608,11 +1617,6 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
         if default_ports {
             options.ports = default_probes();
         }
-        let timeout = if options.dial_timeout_ms == 0 {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(options.dial_timeout_ms)
-        };
         let mut diagnosis = Diagnosis {
             reference: reference.to_owned(),
             ok: true,
@@ -1698,11 +1702,7 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
             diagnosis.finalize();
             return diagnosis;
         }
-        let mut answered = false;
-        for result in probe_ports(&diagnosis.target, &options.ports, timeout) {
-            answered |= result.answered;
-            diagnosis.add(&result.name, result.status, &result.detail);
-        }
+        let answered = diagnosis.probe(&options);
         // Few devices offer all default services. What counts is that the host
         // answers at all, even if only to refuse a connection.
         if default_ports && !answered {
@@ -1717,7 +1717,34 @@ impl<T: Transport, C: CnonceSource> Client<T, C> {
     }
 }
 
+/// Check only the TCP ports of `target`, for a router that must not see the login.
+#[must_use]
+pub fn diagnose_without_login(target: &str, options: &DiagnoseOptions, reason: &str) -> Diagnosis {
+    let mut diagnosis = Diagnosis {
+        reference: target.to_owned(),
+        target: target.to_owned(),
+        ..Diagnosis::default()
+    };
+    diagnosis.add("FRITZ!Box knows host", CheckStatus::Skip, reason);
+    diagnosis.probe(options);
+    diagnosis.finalize();
+    diagnosis
+}
+
 impl Diagnosis {
+    /// Adds one check per port and reports whether the host answered at all.
+    fn probe(&mut self, options: &DiagnoseOptions) -> bool {
+        let timeout = match options.dial_timeout_ms {
+            0 => Duration::from_secs(2),
+            milliseconds => Duration::from_millis(milliseconds),
+        };
+        let mut answered = false;
+        for result in probe_ports(&self.target, &options.ports, timeout) {
+            answered |= result.answered;
+            self.add(&result.name, result.status, &result.detail);
+        }
+        answered
+    }
     fn add(&mut self, name: &str, status: CheckStatus, detail: &str) {
         self.checks.push(Check {
             name: name.to_owned(),
@@ -1836,8 +1863,36 @@ pub fn dial_ssh(target: &str, port: u16, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{all_public, classify_resolved_host, is_private_ip, parse_linux_default_gateway};
-    use std::net::{IpAddr, Ipv4Addr};
+    use super::{
+        CheckStatus, DiagnoseOptions, PortProbe, all_public, classify_resolved_host,
+        diagnose_without_login, is_private_ip, parse_linux_default_gateway,
+    };
+    use std::{
+        io::Read,
+        net::{IpAddr, Ipv4Addr, TcpListener},
+    };
+
+    #[test]
+    fn diagnosis_without_login_only_opens_tcp_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = DiagnoseOptions {
+            ports: vec![PortProbe {
+                port: listener.local_addr().unwrap().port(),
+                label: "web".to_owned(),
+                probe_type: "tcp".to_owned(),
+                optional: true,
+            }],
+            dial_timeout_ms: 500,
+        };
+        let diagnosis = diagnose_without_login("127.0.0.1", &options, "not yours");
+        assert!(diagnosis.ok);
+        let status: Vec<_> = diagnosis.checks.iter().map(|check| check.status).collect();
+        assert_eq!(status, [CheckStatus::Skip, CheckStatus::Ok]);
+        let mut received = Vec::new();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty());
+    }
 
     #[test]
     fn router_classification_matches_go() {

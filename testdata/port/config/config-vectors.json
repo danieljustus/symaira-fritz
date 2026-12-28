@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "oracle": "Go internal/config and configkit production functions",
+  "oracle": "Go internal/config and configkit production functions plus approved project-file opt-in",
   "defaults": {
     "host": "fritz.box",
     "user": "",
@@ -97,6 +97,9 @@
       "id": "project-over-global",
       "global_toml": "[box]\nhost=\"global.box\"\nuser=\"global-user\"\npassword_ref=\"global.ref\"\n",
       "project_toml": "[box]\nhost=\"project.box\"\ntimeout_seconds=30\n",
+      "env": {
+        "SYMFRITZ_PROJECT_CONFIG": "true"
+      },
       "expected": {
         "host": "project.box",
         "user": "global-user",

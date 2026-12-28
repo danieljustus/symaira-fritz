@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
 use symfritz_tr064::{
-    Client, CnonceSource, HomeautoDevice, Method, Request, Response, Transport, TransportError,
+    Client, CnonceSource, HomeautoDevice, MAX_TABLE_ENTRIES, Method, Request, Response, Transport,
+    TransportError,
 };
 
 #[derive(Default)]
@@ -57,8 +58,13 @@ fn client(responses: impl IntoIterator<Item = Response>) -> Client<FakeTransport
 }
 
 #[test]
-fn homeauto_enumeration_maps_fields_until_first_error() {
-    let mut client = client([soap_response(
+fn homeauto_enumeration_maps_fields_until_the_index_is_refused() {
+    let refused = Response {
+        status: 500,
+        body: br#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#.to_vec(),
+        ..Response::default()
+    };
+    let device = soap_response(
         "GetGenericDeviceInfos",
         &[
             ("NewAIN", "12345"),
@@ -67,7 +73,20 @@ fn homeauto_enumeration_maps_fields_until_first_error() {
             ("NewProductName", "DECT 200"),
             ("NewFirmwareVersion", "1.2.3"),
         ],
-    )]);
+    );
+    // The connection breaks after the first device.
+    let error = client([device.clone()]).homeauto_devices().unwrap_err();
+    assert!(error.to_string().contains("end of list"), "{error}");
+    // An unreadable answer is not the end of the list either.
+    let unreadable = Response {
+        status: 200,
+        body: b"<s:Envelope>".to_vec(),
+        ..Response::default()
+    };
+    let devices = client([device.clone(), unreadable]).homeauto_devices();
+    assert!(devices.is_err(), "{devices:?}");
+
+    let mut client = client([device, refused]);
     let devices = client.homeauto_devices().unwrap();
     assert_eq!(
         devices,
@@ -95,6 +114,23 @@ fn homeauto_enumeration_maps_fields_until_first_error() {
     assert_eq!(
         transport.requests[0].headers["SoapAction"],
         "urn:dslforum-org:service:X_AVM-DE_Homeauto:1#GetGenericDeviceInfos"
+    );
+}
+
+#[test]
+fn homeauto_enumeration_stops_at_the_table_limit() {
+    // A router that answers every index must not keep the client busy forever.
+    let endless = (0..MAX_TABLE_ENTRIES + 10)
+        .map(|_| soap_response("GetGenericDeviceInfos", &[("NewAIN", "12345")]));
+    let mut client = client(endless);
+    let error = client.homeauto_devices().unwrap_err();
+    assert!(
+        error.to_string().contains(&MAX_TABLE_ENTRIES.to_string()),
+        "{error}"
+    );
+    assert_eq!(
+        client.into_transport().requests.len(),
+        MAX_TABLE_ENTRIES + 1
     );
 }
 

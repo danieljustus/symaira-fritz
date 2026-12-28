@@ -100,6 +100,10 @@ Edit `host` in the file first if your box is not reachable as `fritz.box`.
 `config init` is intentionally a subcommand rather than a top-level `init`: symfritz
 has one local configuration file and no other initialization state.
 
+A `.symfritz.toml` in the working directory can override that file for one
+project. It is read only when you set `SYMFRITZ_PROJECT_CONFIG=true`, so a file in
+somebody else's checkout cannot choose where your login goes.
+
 ### Where the password comes from
 
 symfritz resolves the password at runtime, in this order (first hit wins):

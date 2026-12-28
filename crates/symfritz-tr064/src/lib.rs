@@ -19,8 +19,8 @@ pub use capabilities::{
     DslLineStats, ErrorKind, Host, LogEvent, MAX_TABLE_ENTRIES, MESH_RESPONSE_LIMIT, MeshInterface,
     MeshLink, MeshNode, MeshTopology, PortProbe, Radio, ResolveHostInfo, Status, StatusError,
     StatusFailure, TrafficData, WlanClient, all_public, classify_resolved_host, default_probes,
-    dial_ssh, dial_tcp, error_kind, is_private_ip, parse_linux_default_gateway,
-    parse_mesh_topology, probe_tr064,
+    diagnose_without_login, dial_ssh, dial_tcp, error_kind, is_private_ip,
+    parse_linux_default_gateway, parse_mesh_topology, probe_tr064,
 };
 pub use client::{
     Client, ClientError, CnonceSource, Method, Request, Response, Transport, TransportError,

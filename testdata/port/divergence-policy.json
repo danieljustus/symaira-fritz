@@ -886,6 +886,60 @@
           "--locked"
         ]
       }
+    },
+    {
+      "id": "SEC-PROJECT-CONFIG-OPT-IN",
+      "scope": {
+        "kind": "project-config-precedence",
+        "cases": [
+          "project-over-global"
+        ]
+      },
+      "surface": "configuration loading",
+      "reason": "Rust reads .symfritz.toml from the working directory only when SYMFRITZ_PROJECT_CONFIG is true, so a foreign checkout cannot choose the router, the vault entry, or the TLS policy.",
+      "rationale": "Rust reads .symfritz.toml from the working directory only when SYMFRITZ_PROJECT_CONFIG is true, so a foreign checkout cannot choose the router, the vault entry, or the TLS policy.",
+      "test": "crates/symfritz-core/tests/config_fixtures.rs::project_file_needs_an_explicit_opt_in",
+      "rust_assertion": {
+        "path": "crates/symfritz-core/tests/config_fixtures.rs",
+        "test": "project_file_needs_an_explicit_opt_in",
+        "command": [
+          "cargo",
+          "test",
+          "-p",
+          "symfritz-core",
+          "--test",
+          "config_fixtures",
+          "project_file_needs_an_explicit_opt_in",
+          "--locked"
+        ]
+      }
+    },
+    {
+      "id": "SEC-CONFIG-INIT-PRIVATE-MODE",
+      "scope": {
+        "kind": "config-file-mode",
+        "cases": [
+          "config-init-existing-force"
+        ]
+      },
+      "surface": "config init --force",
+      "reason": "Rust leaves the configuration file readable by its owner only, also when config init --force replaces an existing file; Go kept the old mode.",
+      "rationale": "Rust leaves the configuration file readable by its owner only, also when config init --force replaces an existing file; Go kept the old mode.",
+      "test": "crates/symfritz-core/tests/config_fixtures.rs::config_init_vectors_preserve_approved_target_contract",
+      "rust_assertion": {
+        "path": "crates/symfritz-core/tests/config_fixtures.rs",
+        "test": "config_init_vectors_preserve_approved_target_contract",
+        "command": [
+          "cargo",
+          "test",
+          "-p",
+          "symfritz-core",
+          "--test",
+          "config_fixtures",
+          "config_init_vectors_preserve_approved_target_contract",
+          "--locked"
+        ]
+      }
     }
   ]
 }

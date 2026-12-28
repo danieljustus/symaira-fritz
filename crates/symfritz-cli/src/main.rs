@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     fmt::Display,
-    io::{self, IsTerminal, Write},
+    io::IsTerminal,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     process::{Command as ProcessCommand, ExitCode},
     sync::{
@@ -18,7 +18,7 @@ use std::{
 use std::process::Stdio;
 
 use clap::CommandFactory;
-use clap_complete::{generate, shells};
+use clap_complete::{Shell, generate};
 use serde::{Deserialize, Serialize};
 use symfritz_aha::{
     Client as AhaClient, ClientError as AhaClientError, Device as AhaDevice, Group as AhaGroup,
@@ -47,6 +47,9 @@ use symfritz_tr064::{
     StatusFailure, TrafficData,
 };
 use url::Url;
+
+#[macro_use]
+mod terminal;
 
 mod dns_cli;
 mod dns_evidence;
@@ -331,12 +334,7 @@ fn main() -> ExitCode {
     let _ = symfritz_tr064::crypto_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "--help") && args.len() == 2 {
-        let mut command = Cli::command();
-        if let Err(error) = command.print_long_help() {
-            eprintln!("Error: {error}");
-            return ExitCode::from(EXIT_OPERATION);
-        }
-        println!();
+        print!("{}\n", Cli::command().render_long_help());
         return ExitCode::SUCCESS;
     }
     let cli = match symfritz_cli::cli::parse_args(&args) {
@@ -349,7 +347,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(symfritz_cli::cli::ParseError::Invalid(message)) => {
-            eprintln!("Error: {message}");
+            eprint!("Error: {message}\n");
             return ExitCode::from(EXIT_OPERATION);
         }
     };
@@ -428,14 +426,7 @@ fn execute(cli: Cli, format: OutputFormat) -> Result<(), HandlerError> {
         return Err(HandlerError::cancelled());
     }
     match cli.command {
-        None => {
-            let mut command = Cli::command();
-            command
-                .print_long_help()
-                .map_err(|error| HandlerError::operation(error.to_string()))?;
-            println!();
-            Ok(())
-        }
+        None => print_help(&[]),
         Some(Command::Version(args)) => execute_version(args, format),
         Some(Command::Help(args)) => print_help(&args.command),
         Some(Command::Status(args)) => execute_status(args, format),
@@ -482,10 +473,7 @@ fn print_help(path: &[String]) -> Result<(), HandlerError> {
     if path == [String::from("auth")] {
         command = command.long_about("Resolve, verify, and store the FRITZ!Box password.\n\nResolution order: SYMFRITZ_PASSWORD env → symvault (password_ref) → macOS\nKeychain → plaintext config. 'auth login' captures the password once, verifies\nit against the box, and stores it in the Keychain or symvault so nothing sits in\na dotfile.");
     }
-    command
-        .print_long_help()
-        .map_err(|error| HandlerError::operation(error.to_string()))?;
-    println!();
+    print!("{}\n", command.render_long_help());
     Ok(())
 }
 
@@ -542,7 +530,8 @@ fn execute_status(args: StatusArgs, format: OutputFormat) -> Result<(), HandlerE
         }
     }
     if status.partial {
-        eprintln!("\nWarning: {} sub-queries failed:", status.errors.len());
+        eprintln!();
+        eprintln!("Warning: {} sub-queries failed:", status.errors.len());
         for error in &status.errors {
             eprintln!("  • {}/{}: {}", error.service, error.action, error.message);
         }
@@ -1028,10 +1017,11 @@ fn execute_traffic(args: TrafficArgs, format: OutputFormat) -> Result<(), Handle
         match format {
             OutputFormat::Text => print_traffic(&stats),
             // One compact object per line, so a reader can follow the stream.
-            OutputFormat::Json if args.watch => serde_json::to_string(&stats)
-                .map_err(io::Error::from)
-                .and_then(|line| writeln!(io::stdout(), "{line}"))
-                .map_err(|error| HandlerError::operation(error.to_string()))?,
+            OutputFormat::Json if args.watch => {
+                let line = serde_json::to_string(&stats)
+                    .map_err(|error| HandlerError::operation(error.to_string()))?;
+                println!("{line}");
+            }
             _ => print_structured(&stats, format)?,
         }
 
@@ -1216,7 +1206,7 @@ impl<'a> From<&'a LogEvent> for LogOutput<'a> {
 }
 
 fn execute_services(args: ServicesArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let config = symfritz_core::config::load_config().map_err(config_error)?;
+    let config = load_config().map_err(config_error)?;
     let mut client = make_tr064(&config.box_config, "")?;
     if let Some(name) = args.service {
         return show_actions(&mut client, &name, format);
@@ -1494,9 +1484,8 @@ fn execute_auth_trust(args: TrustArgs, format: OutputFormat) -> Result<(), Handl
         };
         print_structured(&payload, format)?;
     } else if reset {
-        println!(
-            "Reset certificate pin for {host}.\nNext TLS connection will pin the current certificate."
-        );
+        println!("Reset certificate pin for {host}.");
+        println!("Next TLS connection will pin the current certificate.");
     } else {
         println!("No pin recorded for {host}.");
     }
@@ -1529,7 +1518,7 @@ fn show_pins(store: &PinStore, format: OutputFormat) -> Result<(), HandlerError>
 }
 
 fn execute_auth_test(format: OutputFormat) -> Result<(), HandlerError> {
-    let config = symfritz_core::config::load_config().map_err(config_error)?;
+    let config = load_config().map_err(config_error)?;
     let result = resolve(&SecretOptions::from(&config.box_config)).map_err(secret_error)?;
     if result.source == CredentialSource::None || result.password.trim().is_empty() {
         return Err(HandlerError::auth(
@@ -1569,12 +1558,15 @@ fn execute_auth_test(format: OutputFormat) -> Result<(), HandlerError> {
     verdict?;
     if let Err(error) = &tr064 {
         if symfritz_tr064::error_kind(error) == ErrorKind::Unauthorized {
-            println!("\nNote: TR-064 needs a box user with the permission \"FRITZ!Box Settings\".");
+            println!();
+            println!("Note: TR-064 needs a box user with the permission \"FRITZ!Box Settings\".");
         } else {
-            println!("\nNote: {TR064_HINT}.");
+            println!();
+            println!("Note: {TR064_HINT}.");
         }
     }
-    println!("\nOK: credential is valid.");
+    println!();
+    println!("OK: credential is valid.");
     Ok(())
 }
 
@@ -1608,7 +1600,7 @@ fn verify_credential(
 }
 
 fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let mut config = symfritz_core::config::load_config().map_err(config_error)?;
+    let mut config = load_config().map_err(config_error)?;
     let env_password = std::env::var("SYMFRITZ_PASSWORD")
         .ok()
         .filter(|password| !password.is_empty());
@@ -1754,7 +1746,7 @@ fn save_login_settings(
 }
 
 fn execute_auth_store(args: AuthStoreArgs, format: OutputFormat) -> Result<(), HandlerError> {
-    let config = symfritz_core::config::load_config().map_err(config_error)?;
+    let config = load_config().map_err(config_error)?;
     let password = match std::env::var("SYMFRITZ_PASSWORD") {
         Ok(password) if !password.is_empty() => password,
         _ => prompt_line(
@@ -1928,7 +1920,6 @@ fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
     #[cfg(not(unix))]
     {
         let _ = (stdin, hidden);
-        let _ = std::io::stdout().flush();
         Err(HandlerError::operation(
             "cannot prompt for password: hidden terminal input is unsupported on this platform",
         ))
@@ -2281,12 +2272,32 @@ fn execute_mcp() -> Result<(), HandlerError> {
 
 /// Writes a JSON or YAML payload to stdout.
 fn print_structured<T: Serialize>(value: &T, format: OutputFormat) -> Result<(), HandlerError> {
-    output::write(&mut io::stdout(), value, format)
-        .map_err(|error| HandlerError::operation(error.to_string()))
+    print!(
+        "{}",
+        output::render(value, format).map_err(HandlerError::operation)?
+    );
+    Ok(())
+}
+
+/// Loads the configuration and mentions a project file that was left out.
+fn load_config() -> Result<Config, symfritz_core::config::ConfigError> {
+    use symfritz_core::config::{PROJECT_CONFIG_ENV, project_config_path};
+
+    static NOTE: std::sync::Once = std::sync::Once::new();
+    let config = symfritz_core::config::load_config()?;
+    let decided = std::env::var_os(PROJECT_CONFIG_ENV).is_some_and(|value| !value.is_empty());
+    if !decided && project_config_path(std::path::Path::new(".")).exists() {
+        NOTE.call_once(|| {
+            eprintln!(
+                "note: ignoring .symfritz.toml in this directory; set {PROJECT_CONFIG_ENV}=true to use it"
+            );
+        });
+    }
+    Ok(config)
 }
 
 fn load_connection() -> Result<(Config, String), HandlerError> {
-    let config = symfritz_core::config::load_config().map_err(config_error)?;
+    let config = load_config().map_err(config_error)?;
     let result = resolve(&SecretOptions::from(&config.box_config)).map_err(secret_error)?;
     if result.source == CredentialSource::None || result.password.trim().is_empty() {
         return Err(HandlerError::auth(
@@ -2578,6 +2589,44 @@ mod tests {
     }
 
     #[test]
+    fn only_the_configured_router_may_see_the_login() {
+        use std::net::IpAddr;
+
+        struct Network {
+            dns: Vec<IpAddr>,
+            gateway: IpAddr,
+            boxes: Vec<IpAddr>,
+        }
+        impl super::DetectionRuntime for Network {
+            fn resolve(&mut self, _: &str) -> Vec<IpAddr> {
+                self.dns.clone()
+            }
+            fn gateway(&mut self) -> Option<IpAddr> {
+                Some(self.gateway)
+            }
+            fn probe(&mut self, ip: IpAddr, _: u16) -> bool {
+                self.boxes.contains(&ip)
+            }
+        }
+
+        let own: IpAddr = "192.168.178.1".parse().unwrap();
+        let foreign: IpAddr = "10.0.0.1".parse().unwrap();
+        for (dns, boxes, expected) in [
+            (vec![own], vec![own, foreign], (own, true)),
+            (vec![own], vec![foreign], (foreign, false)),
+            (vec![], vec![foreign], (foreign, false)),
+        ] {
+            let mut network = Network {
+                dns,
+                gateway: foreign,
+                boxes,
+            };
+            let (router, configured) = super::find_router(&mut network, "fritz.box").unwrap();
+            assert_eq!((router, configured), (expected.0.to_string(), expected.1));
+        }
+    }
+
+    #[test]
     fn detection_accepts_a_description_longer_than_it_reads() {
         use super::DetectionRuntime;
         use std::io::{Read, Write};
@@ -2828,28 +2877,38 @@ fn execute_diagnose(args: DiagnoseArgs, format: OutputFormat) -> Result<(), Hand
 }
 
 fn execute_diagnose_router(ports: Vec<u16>, format: OutputFormat) -> Result<(), HandlerError> {
-    let mut config = symfritz_core::config::load_config().map_err(config_error)?;
-    let password = resolve(&SecretOptions::from(&config.box_config))
-        .map_err(secret_error)?
-        .password;
-    let configured_host = config.box_config.host.clone();
-    let router_host = match std::env::var("SYMFRITZ_HOST") {
-        Ok(value) if !value.is_empty() => value,
-        _ => discover_box_with(&mut SystemDetectionRuntime, &configured_host)?,
+    let config = load_config().map_err(config_error)?;
+    let (router_host, configured) = match std::env::var("SYMFRITZ_HOST") {
+        Ok(value) if !value.is_empty() => (value, true),
+        _ => {
+            let origin = origin_url(&config.box_config, true)?;
+            let host = origin.host_str().unwrap_or_default();
+            find_router(&mut SystemDetectionRuntime, host.trim_matches(['[', ']']))?
+        }
     };
-    config.box_config.host = router_host.clone();
-    let mut client = make_tr064(&config.box_config, &password)?;
-    let diagnosis = client.diagnose(
-        &router_host,
-        symfritz_tr064::DiagnoseOptions {
-            ports: if ports.is_empty() {
-                router_probes()
-            } else {
-                custom_probes(ports, true)
-            },
-            dial_timeout_ms: 2_000,
+    let options = symfritz_tr064::DiagnoseOptions {
+        ports: if ports.is_empty() {
+            router_probes()
+        } else {
+            custom_probes(ports, true)
         },
-    );
+        dial_timeout_ms: 2_000,
+    };
+    let diagnosis = if configured {
+        let password = resolve(&SecretOptions::from(&config.box_config))
+            .map_err(secret_error)?
+            .password;
+        // Connects by the configured name, so its certificate pin applies.
+        make_tr064(&config.box_config, &password)?.diagnose(&router_host, options)
+    } else {
+        symfritz_tr064::diagnose_without_login(
+            &router_host,
+            &options,
+            &format!(
+                "login withheld: not the configured box; if it is yours, set SYMFRITZ_HOST={router_host}"
+            ),
+        )
+    };
     render_diagnosis(
         &diagnosis,
         format,
@@ -2879,8 +2938,9 @@ fn render_diagnosis(
                 check.detail
             );
         }
+        println!();
         println!(
-            "\nResult: {}",
+            "Result: {}",
             if diagnosis.ok {
                 "reachable (no failed checks)"
             } else {
@@ -2989,6 +3049,21 @@ impl DetectionRuntime for SystemDetectionRuntime {
     }
 }
 
+/// Finds the router to diagnose and tells whether it is the configured one.
+/// Discovery also accepts whatever answers at the default gateway, and that
+/// device must not see the login.
+fn find_router<R: DetectionRuntime>(
+    runtime: &mut R,
+    configured_host: &str,
+) -> Result<(String, bool), HandlerError> {
+    let router = discover_box_with(runtime, configured_host)?;
+    let configured = runtime
+        .resolve(configured_host)
+        .iter()
+        .any(|ip| ip.to_string() == router);
+    Ok((router, configured))
+}
+
 fn discover_box_with<R: DetectionRuntime>(
     runtime: &mut R,
     configured_host: &str,
@@ -3035,7 +3110,7 @@ struct DetectOutput {
 }
 
 fn execute_detect(format: OutputFormat) -> Result<(), HandlerError> {
-    let config = match symfritz_core::config::load_config() {
+    let config = match load_config() {
         Ok(config) => config,
         Err(error) => {
             eprintln!("warning: config error: {error}");
@@ -3054,11 +3129,14 @@ fn execute_detect(format: OutputFormat) -> Result<(), HandlerError> {
     } else {
         println!("Detected FRITZ!Box at: {ip}");
         if ip != configured_host {
-            println!(
-                "Configured host: {configured_host}\n\nSuggested config snippet:\n  [box]\n  host = \"{ip}\""
-            );
+            println!("Configured host: {configured_host}");
+            println!();
+            println!("Suggested config snippet:");
+            println!("  [box]");
+            println!("  host = \"{ip}\"");
         }
-        println!("\nVerifying connection... ok");
+        println!();
+        println!("Verifying connection... ok");
     }
     Ok(())
 }
@@ -3258,8 +3336,9 @@ fn execute_home_list(args: HomeListArgs, format: OutputFormat) -> Result<(), Han
         return Ok(());
     }
     if !devices.is_empty() {
+        println!("Devices:");
         println!(
-            "Devices:\n{:<16}  {:<20}  {:<8}  {:<8}  INFO",
+            "{:<16}  {:<20}  {:<8}  {:<8}  INFO",
             "AIN", "NAME", "STATE", "PRESENT"
         );
         for device in &devices {
@@ -3315,7 +3394,9 @@ fn execute_home_list(args: HomeListArgs, format: OutputFormat) -> Result<(), Han
         }
     }
     if !groups.is_empty() {
-        println!("\nGroups:\n{:<16}  {:<20}  MEMBERS", "AIN", "NAME");
+        println!();
+        println!("Groups:");
+        println!("{:<16}  {:<20}  MEMBERS", "AIN", "NAME");
         for group in groups {
             println!(
                 "{:<16}  {:<20}  {}",
@@ -3516,7 +3597,8 @@ fn execute_scrape(args: ScrapeArgs) -> Result<(), HandlerError> {
     let raw = client
         .scrape_data_lua(&args.page, &params)
         .map_err(|error| HandlerError::operation(format!("scrape failed: {error}")))?;
-    println!("{raw}");
+    // A raw carriage return in JSON is white space between two values.
+    print!("{}\n", output::escape_controls(&raw).replace('\r', ""));
     Ok(())
 }
 
@@ -3573,7 +3655,7 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
             format!("cannot inspect configuration file: {error}"),
         ),
     }
-    let mut config = match symfritz_core::config::load_config() {
+    let mut config = match load_config() {
         Ok(config) => {
             if config_missing {
                 add(
@@ -3747,8 +3829,9 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
             };
             println!("  {glyph} {:<18} {}", check.name, check.detail);
         }
+        println!();
         println!(
-            "\nResult: {}",
+            "Result: {}",
             if report.healthy {
                 "healthy"
             } else {
@@ -3791,10 +3874,10 @@ fn execute_version(args: VersionArgs, format: OutputFormat) -> Result<(), Handle
     print!("{}", render_version(format, VERSION));
     if args.check {
         match check_for_update(VERSION) {
-            Ok(Some(release)) => println!(
-                "Update available: {}\nDownload: {}",
-                release.tag_name, release.html_url
-            ),
+            Ok(Some(release)) => {
+                println!("Update available: {}", release.tag_name);
+                println!("Download: {}", release.html_url);
+            }
             Ok(None) => println!("Already up to date."),
             Err(error) => eprintln!("update check failed: {error}"),
         }
@@ -3875,38 +3958,19 @@ fn parse_stable_version(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn execute_completion(command: CompletionCommand) -> Result<(), HandlerError> {
+    let (shell, args) = match command {
+        CompletionCommand::Bash(args) => (Shell::Bash, args),
+        CompletionCommand::Fish(args) => (Shell::Fish, args),
+        CompletionCommand::Powershell(args) => (Shell::PowerShell, args),
+        CompletionCommand::Zsh(args) => (Shell::Zsh, args),
+    };
     let mut root = Cli::command();
-    match command {
-        CompletionCommand::Bash(args) => {
-            if args.no_descriptions {
-                strip_command_descriptions(&mut root);
-            }
-            generate(shells::Bash, &mut root, "symfritz", &mut std::io::stdout());
-        }
-        CompletionCommand::Fish(args) => {
-            if args.no_descriptions {
-                strip_command_descriptions(&mut root);
-            }
-            generate(shells::Fish, &mut root, "symfritz", &mut std::io::stdout());
-        }
-        CompletionCommand::Powershell(args) => {
-            if args.no_descriptions {
-                strip_command_descriptions(&mut root);
-            }
-            generate(
-                shells::PowerShell,
-                &mut root,
-                "symfritz",
-                &mut std::io::stdout(),
-            );
-        }
-        CompletionCommand::Zsh(args) => {
-            if args.no_descriptions {
-                strip_command_descriptions(&mut root);
-            }
-            generate(shells::Zsh, &mut root, "symfritz", &mut std::io::stdout());
-        }
+    if args.no_descriptions {
+        strip_command_descriptions(&mut root);
     }
+    let mut script = Vec::new();
+    generate(shell, &mut root, "symfritz", &mut script);
+    print!("{}", String::from_utf8_lossy(&script));
     Ok(())
 }
 fn strip_command_descriptions(command: &mut clap::Command) {

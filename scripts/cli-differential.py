@@ -753,6 +753,8 @@ _DIRECT_CASE_BINDINGS: dict[str, frozenset[str]] = {
     "CAP-CALL-LIMIT-AFTER-FILTER": frozenset({"calls-filtered-limit"}),
     "CAP-MESH-UID-ALIASES": frozenset({"mesh-path-and-sid", "mesh-yaml"}),
     "SEC-HOST-SELECTOR-EXACTLY-ONE": frozenset({"hosts get", "wol"}),
+    "SEC-PROJECT-CONFIG-OPT-IN": frozenset({"project-over-global"}),
+    "SEC-CONFIG-INIT-PRIVATE-MODE": frozenset({"config-init-existing-force"}),
     "MCP-HOME-SWITCH-BOOLEAN": frozenset({"home_switch"}),
     "CLI-FIRMWARE-EXTENSION": frozenset({"firmware-help-extension"}),
     "MCP-FIRMWARE-EXTENSION": frozenset({"firmware-tools-extension"}),
@@ -1242,7 +1244,7 @@ def run_rust_assertions(root: Path, policy: dict[str, Any]) -> None:
                 f"{label}: Rust assertion failed with exit code {completed.returncode}"
             )
         _assertion_ran_one_test(completed.stdout + completed.stderr, assertion["test"], label)
-        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION", "CLI-PORTS-EXTENSION", "CLI-SERVICES-ACTIONS", "CLI-AUTH-TRUST-LIST", "CLI-VERSION-CHECK-STRUCTURED", "CLI-FIRST-RUN-LOGIN"}:
+        if target["id"] in {"MCP-HOME-SWITCH-BOOLEAN", "CLI-FIRMWARE-EXTENSION", "MCP-FIRMWARE-EXTENSION", "CLI-DNS-EXTENSION", "CLI-HOSTS-PIN-EXTENSION", "CLI-PORTS-EXTENSION", "CLI-SERVICES-ACTIONS", "CLI-AUTH-TRUST-LIST", "CLI-VERSION-CHECK-STRUCTURED", "CLI-FIRST-RUN-LOGIN", "SEC-PROJECT-CONFIG-OPT-IN"}:
             for case in _DIRECT_CASE_BINDINGS[target["id"]]:
                 _mark_policy_case(policy, target["id"], case, label)
 
@@ -2063,6 +2065,13 @@ def config_init_pair(go: str, rust: str, force: bool, existing: bool, policy: di
         raise AssertionError(f"{label}: exact mismatch Go={left_streams!r} Rust={right_streams!r}")
     left_bytes = _config_template_transform(label, left_bytes, policy, "oracle")
     right_bytes = _config_template_transform(label, right_bytes, policy, "candidate")
+    if existing and force and os.name != "nt":
+        # Go keeps the old file's mode; Rust must leave a private file.
+        target = "SEC-CONFIG-INIT-PRIVATE-MODE"
+        _require_target_case(policy, target, label, label)
+        if right_mode != 0o600: raise AssertionError(f"{target} {label}: Rust config mode is {right_mode!r}, expected 0600")
+        _mark_policy_case(policy, target, label, label)
+        right_mode = left_mode
     if (left_bytes, left_mode) != (right_bytes, right_mode): raise AssertionError(f"{label}: config bytes/mode mismatch")
     print(f"PASS {label}")
 

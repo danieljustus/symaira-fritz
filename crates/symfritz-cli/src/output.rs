@@ -1,36 +1,38 @@
 #![deny(unsafe_code)]
 
-use std::io::{self, Write};
-
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::OutputFormat;
 
 /// Serialize a command payload using the same JSON-first contract as the Go CLI.
+/// The result contains no character that a terminal would execute.
 pub fn render<T: Serialize>(value: &T, format: OutputFormat) -> Result<String, String> {
     match format {
         OutputFormat::Text => Err("text output requires a command renderer".to_owned()),
         OutputFormat::Json => serde_json::to_string_pretty(value)
-            .map(|json| format!("{json}\n"))
+            .map(|json| escape_controls(&json) + "\n")
             .map_err(|error| error.to_string()),
         OutputFormat::Yaml => {
             let value = serde_json::to_value(value).map_err(|error| error.to_string())?;
             let mut output = String::new();
             render_yaml(&value, 0, &mut output);
-            Ok(output)
+            Ok(escape_controls(&output))
         }
     }
 }
 
-/// Write a structured payload without allowing serialization failures to reach stdout.
-pub fn write<T: Serialize, W: Write>(
-    writer: &mut W,
-    value: &T,
-    format: OutputFormat,
-) -> io::Result<()> {
-    let rendered = render(value, format).map_err(io::Error::other)?;
-    writer.write_all(rendered.as_bytes())
+/// Escapes DEL and the C1 control characters, which JSON allows in strings but
+/// some terminals execute. The escaped text has the same meaning.
+pub fn escape_controls(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for character in json.chars() {
+        match character {
+            '\u{7f}'..='\u{9f}' => escaped.push_str(&format!("\\u{:04x}", u32::from(character))),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
 }
 
 fn render_yaml(value: &Value, indent: usize, output: &mut String) {
@@ -129,7 +131,7 @@ fn write_indent(output: &mut String, indent: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::render;
+    use super::{escape_controls, render};
     use crate::OutputFormat;
     use serde::Serialize;
 
@@ -139,6 +141,15 @@ mod tests {
         #[serde(skip_serializing_if = "Option::is_none")]
         omitted: Option<String>,
         values: Vec<u32>,
+    }
+
+    #[test]
+    fn escaped_controls_keep_the_value() {
+        let json = "{\"name\": \"a\u{85}\u{9b}\u{7f}ü\"}";
+        let escaped = escape_controls(json);
+        assert_eq!(escaped, r#"{"name": "a\u0085\u009b\u007fü"}"#);
+        let parse = |text| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(parse(&escaped), parse(json));
     }
 
     #[test]
