@@ -27,6 +27,15 @@ use crate::{Method, Request, Response, Transport, TransportError};
 /// Default maximum response size for a concrete transport.
 pub const DEFAULT_RESPONSE_LIMIT: usize = 8 << 20;
 
+/// The longest wait for an address while another one is left to try.
+const ADDRESS_PATIENCE: Duration = Duration::from_secs(2);
+
+/// The box announces that it keeps an idle connection for 60 seconds and
+/// serves 300 requests on it. Staying far below both means that it never hangs
+/// up while a request is on its way.
+const MAX_IDLE: Duration = Duration::from_secs(5);
+const MAX_REQUESTS_PER_CONNECTION: u32 = 100;
+
 /// Error text for a request refused at the cancellation boundary.
 const CANCELLED_REQUEST: &str = "request cancelled";
 
@@ -125,6 +134,7 @@ pub struct BlockingHttpTransport {
     fallback_warned: Once,
     warning_sink: Option<WarningSink>,
     cancellation: Option<CancellationCheck>,
+    idle: Option<IdleConnection>,
 }
 
 impl fmt::Debug for BlockingHttpTransport {
@@ -195,6 +205,7 @@ impl BlockingHttpTransport {
             fallback_warned: Once::new(),
             warning_sink: config.warning_sink,
             cancellation: None,
+            idle: None,
         })
     }
 
@@ -232,45 +243,66 @@ impl BlockingHttpTransport {
         });
     }
 
-    fn execute(&self, request: &Request, url: &Url) -> Result<Response, HttpTransportError> {
+    fn execute(&mut self, request: &Request, url: &Url) -> Result<Response, HttpTransportError> {
         let deadline = Instant::now() + self.timeout;
-        let stream = self.connect(url, deadline)?;
-        if url.scheme() == "https" {
-            let server_name = server_name(url).map_err(|message| request_error(url, message))?;
-            let connection = ClientConnection::new(self.tls_config.clone(), server_name)
-                .map_err(|error| request_error(url, format!("TLS handshake failed: {error}")))?;
-            let mut tls = StreamOwned::new(connection, stream);
-            tls.conn
-                .complete_io(&mut tls.sock)
-                .map_err(|error| classify_io_error(error, url, "completing TLS handshake"))?;
-            if !self.insecure_tls {
-                let certificate = tls
-                    .conn
-                    .peer_certificates()
-                    .and_then(|certificates| certificates.first())
-                    .ok_or_else(|| request_error(url, "TLS peer certificate is unavailable"))?;
-                self.record_peer_pin(url, certificate)?;
-            }
-            return exchange(tls, request, url, deadline);
+        let idle = self.idle.take().filter(|idle| idle.can_serve(url));
+        let (mut connection, served) = match idle {
+            Some(idle) => (idle.connection, idle.served),
+            None => (BufReader::new(self.open(url, deadline)?), 0),
+        };
+        limit_socket(connection.get_ref().socket(), url, deadline)?;
+        let (response, reusable) = exchange(&mut connection, request, url, deadline)?;
+        if reusable {
+            self.idle = Some(IdleConnection {
+                connection,
+                served: served + 1,
+                since: Instant::now(),
+            });
         }
-        exchange(stream, request, url, deadline)
+        Ok(response)
     }
 
-    fn connect(&self, url: &Url, deadline: Instant) -> Result<TcpStream, HttpTransportError> {
+    /// Opens a connection and, for HTTPS, checks the certificate pin.
+    fn open(&mut self, url: &Url, deadline: Instant) -> Result<Connection, HttpTransportError> {
+        let stream = self.connect(url, deadline)?;
+        if url.scheme() != "https" {
+            return Ok(Connection::Plain(stream));
+        }
+        let server_name = server_name(url).map_err(|message| request_error(url, message))?;
+        let connection = ClientConnection::new(self.tls_config.clone(), server_name)
+            .map_err(|error| request_error(url, format!("TLS handshake failed: {error}")))?;
+        let mut tls = StreamOwned::new(connection, stream);
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|error| classify_io_error(error, url, "completing TLS handshake"))?;
+        if !self.insecure_tls {
+            let certificate = tls
+                .conn
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .ok_or_else(|| request_error(url, "TLS peer certificate is unavailable"))?;
+            self.record_peer_pin(url, certificate)?;
+        }
+        Ok(Connection::Tls(Box::new(tls)))
+    }
+
+    fn connect(&mut self, url: &Url, deadline: Instant) -> Result<TcpStream, HttpTransportError> {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| request_error(url, "request URL has no port"))?;
         let mut last_error = None;
-        for ip in &self.resolved_ips {
-            let address = SocketAddr::new(*ip, port);
-            match TcpStream::connect_timeout(&address, remaining(deadline)) {
+        for index in 0..self.resolved_ips.len() {
+            let mut patience = remaining(deadline);
+            if index + 1 < self.resolved_ips.len() {
+                // An address that does not answer must leave time for the next.
+                patience = (patience / 2).min(ADDRESS_PATIENCE);
+            }
+            let address = SocketAddr::new(self.resolved_ips[index], port);
+            match TcpStream::connect_timeout(&address, patience) {
                 Ok(stream) => {
-                    stream
-                        .set_read_timeout(Some(remaining(deadline)))
-                        .map_err(|error| classify_io_error(error, url, "setting read timeout"))?;
-                    stream
-                        .set_write_timeout(Some(remaining(deadline)))
-                        .map_err(|error| classify_io_error(error, url, "setting write timeout"))?;
+                    // Later connections start with the address that answered.
+                    self.resolved_ips.swap(0, index);
+                    limit_socket(&stream, url, deadline)?;
                     return Ok(stream);
                 }
                 Err(error) => last_error = Some(error),
@@ -373,6 +405,84 @@ impl Transport for BlockingHttpTransport {
     }
 }
 
+/// A connection to the router.
+enum Connection {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Connection {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(stream) => &stream.sock,
+        }
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buffer),
+            Self::Tls(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buffer),
+            Self::Tls(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// A connection that the box offered to keep open after its last response.
+struct IdleConnection {
+    connection: BufReader<Connection>,
+    served: u32,
+    since: Instant,
+}
+
+impl IdleConnection {
+    /// Reports whether the next request can use this connection: it must have
+    /// the right encryption, and the box must neither have closed it nor sent
+    /// anything since the last response.
+    fn can_serve(&self, url: &Url) -> bool {
+        let connection = self.connection.get_ref();
+        let socket = connection.socket();
+        matches!(connection, Connection::Tls(_)) == (url.scheme() == "https")
+            && self.served < MAX_REQUESTS_PER_CONNECTION
+            && self.since.elapsed() < MAX_IDLE
+            && socket.set_nonblocking(true).is_ok()
+            && matches!(socket.peek(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && socket.set_nonblocking(false).is_ok()
+    }
+}
+
+fn limit_socket(
+    socket: &TcpStream,
+    url: &Url,
+    deadline: Instant,
+) -> Result<(), HttpTransportError> {
+    let left = remaining(deadline);
+    if left.is_zero() {
+        return Err(request_error(url, "request timed out"));
+    }
+    socket
+        .set_read_timeout(Some(left))
+        .and_then(|()| socket.set_write_timeout(Some(left)))
+        .map_err(|error| classify_io_error(error, url, "setting socket timeout"))
+}
+
 fn remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
@@ -398,7 +508,12 @@ fn request_error(url: &Url, message: impl Into<String>) -> HttpTransportError {
 }
 
 fn classify_io_error(error: io::Error, url: &Url, phase: &str) -> HttpTransportError {
-    let message = format!("{phase}: {}", error);
+    // An expired socket timeout otherwise reads "Resource temporarily
+    // unavailable".
+    let message = match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => format!("{phase}: timed out"),
+        _ => format!("{phase}: {error}"),
+    };
     let url = redact_url(url);
     if phase == "connecting" && endpoint_unreachable_message(&message) {
         HttpTransportError::EndpointUnavailable { url, message }
@@ -407,23 +522,46 @@ fn classify_io_error(error: io::Error, url: &Url, phase: &str) -> HttpTransportE
     }
 }
 
-/// Sends one request and reads its bounded response.
+/// Sends one request and reads its bounded response. Also reports whether the
+/// connection can carry another request: the box must offer that, and nothing
+/// of this response may be left unread.
 fn exchange<S: Read + Write>(
-    mut stream: S,
+    connection: &mut BufReader<S>,
     request: &Request,
     url: &Url,
     deadline: Instant,
-) -> Result<Response, HttpTransportError> {
-    write_request(&mut stream, request, url)
+) -> Result<(Response, bool), HttpTransportError> {
+    write_request(connection.get_mut(), request, url)
         .map_err(|error| classify_io_error(error, url, "writing request"))?;
-    let mut reader = BufReader::new(stream);
-    let (status, headers) = read_response_headers(&mut reader, url, deadline)?;
+    let (status, headers) = loop {
+        let head = read_response_headers(connection, url, deadline)?;
+        match head.0 {
+            101 => return Err(request_error(url, "unexpected switch to another protocol")),
+            // An interim response only announces the final one.
+            100..200 => {}
+            _ => break head,
+        }
+    };
     let limit = request.response_limit.min(DEFAULT_RESPONSE_LIMIT);
-    let body = read_response_body(&mut reader, status, &headers, limit, url, deadline)?;
-    Ok(Response {
+    let body = read_response_body(connection, status, &headers, limit, url, deadline)?;
+    let reusable = has_connection_option(&headers, "keep-alive")
+        && headers
+            .get("content-length")
+            .is_some_and(|length| length.parse() == Ok(body.len()))
+        && connection.buffer().is_empty();
+    let response = Response {
         status,
         headers,
         body,
+    };
+    Ok((response, reusable))
+}
+
+fn has_connection_option(headers: &BTreeMap<String, String>, option: &str) -> bool {
+    headers.get("connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case(option))
     })
 }
 
@@ -441,7 +579,7 @@ fn write_request<S: Write>(stream: &mut S, request: &Request, url: &Url) -> io::
         None => host.to_owned(),
     };
     let mut wire = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: identity\r\n",
         request_target(url)
     );
     for (name, value) in &request.headers {
@@ -466,10 +604,11 @@ fn write_request<S: Write>(stream: &mut S, request: &Request, url: &Url) -> io::
         wire.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
     }
     wire.push_str("\r\n");
-    stream.write_all(wire.as_bytes())?;
-    if !request.body.is_empty() {
-        stream.write_all(&request.body)?;
-    }
+    // One write: on a connection that stays open, the system holds back a
+    // second small packet until the box has confirmed the first.
+    let mut wire = wire.into_bytes();
+    wire.extend_from_slice(&request.body);
+    stream.write_all(&wire)?;
     stream.flush()
 }
 
@@ -653,12 +792,7 @@ fn read_response_body<S: Read>(
     if transfer_encoding.is_some() {
         return read_chunked_body(stream, limit, url, deadline);
     }
-    let connection_close = headers.get("connection").is_some_and(|value| {
-        value
-            .split(',')
-            .any(|item| item.trim().eq_ignore_ascii_case("close"))
-    });
-    if !connection_close {
+    if !has_connection_option(headers, "close") {
         return Err(request_error(
             url,
             "response body has no framing or connection close",
@@ -1258,6 +1392,149 @@ mod tests {
         transport.warn_once();
         assert_eq!(*calls.lock().unwrap(), 1);
         let _ = fs::remove_file(path);
+    }
+
+    fn plain_transport(address: SocketAddr, timeout: Duration) -> BlockingHttpTransport {
+        BlockingHttpTransport::new(HttpTransportConfig {
+            timeout,
+            ..HttpTransportConfig::new(
+                format!("http://{address}").parse().unwrap(),
+                PinStore::new(""),
+            )
+        })
+        .unwrap()
+    }
+
+    /// Delivers prepared answers and ignores what is sent.
+    struct Loopback(io::Cursor<Vec<u8>>);
+
+    impl Read for Loopback {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Write for Loopback {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn get(address: SocketAddr) -> Request {
+        Request {
+            method: Method::Get,
+            url: format!("http://{address}/tr64desc.xml"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            response_limit: 4,
+        }
+    }
+
+    #[test]
+    fn requests_share_a_connection_only_while_the_box_keeps_it_open() {
+        use std::{net::TcpListener, sync::mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (served, connections) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Each entry is one connection with its answers.
+            for (number, answers) in [
+                // The second body exceeds the limit, so bytes stay unread.
+                &[
+                    "keep-alive\r\nContent-Length: 2\r\n\r\nOK",
+                    "Keep-Alive\r\nContent-Length: 6\r\n\r\nOKmore",
+                ][..],
+                &["close\r\nContent-Length: 2\r\n\r\nOK"],
+                // Offers to stay open, but hangs up at once.
+                &["keep-alive\r\nContent-Length: 2\r\n\r\nOK"],
+                &["keep-alive\r\nContent-Length: 2\r\n\r\nOK"],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                for answer in answers {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: {answer}").unwrap();
+                }
+                drop(stream);
+                served.send(number).unwrap();
+            }
+        });
+        let mut transport = plain_transport(address, Duration::from_secs(5));
+        let mut send = || transport.send(get(address)).unwrap().body;
+        assert_eq!(send(), b"OK");
+        assert!(connections.try_recv().is_err());
+        assert_eq!(send(), b"OKmo");
+        assert_eq!(connections.recv().unwrap(), 0);
+        for number in 1..4 {
+            assert_eq!(send(), b"OK");
+            // Waiting for the hang-up keeps the next request deterministic.
+            assert_eq!(connections.recv().unwrap(), number);
+        }
+    }
+
+    #[test]
+    fn interim_responses_are_not_taken_for_the_answer() {
+        let exchange = |answers: &str| {
+            let url = Url::parse("http://192.168.178.1:49000/tr64desc.xml").unwrap();
+            let address = "192.168.178.1:49000".parse().unwrap();
+            let mut connection = BufReader::new(Loopback(io::Cursor::new(answers.into())));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            super::exchange(&mut connection, &get(address), &url, deadline)
+        };
+        let answer = "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nOK";
+        let interim =
+            "HTTP/1.1 100 Continue\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+        let (response, reusable) = exchange(&format!("{interim}{interim}{answer}")).unwrap();
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (200, &b"OK"[..])
+        );
+        assert!(reusable);
+        // Nobody asked for another protocol.
+        let switch = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+        assert!(exchange(&format!("{switch}{answer}")).is_err());
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_leaves_time_for_the_next_one() {
+        use std::net::TcpListener;
+
+        // A full accept queue makes the first address swallow new connections.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let mut queue = Vec::new();
+        while let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+            queue.push(stream);
+        }
+        let answering = TcpListener::bind(("::1", address.port())).unwrap();
+        std::thread::spawn(move || {
+            for stream in answering.incoming() {
+                let mut stream = stream.unwrap();
+                assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let mut transport = plain_transport(address, Duration::from_secs(1));
+        let next = "::1".parse().unwrap();
+        transport.resolved_ips.push(next);
+        assert_eq!(transport.send(get(address)).unwrap().status, 200);
+        // Later requests start with the address that answered.
+        assert_eq!(transport.resolved_ips[0], next);
+        assert_eq!(transport.send(get(address)).unwrap().status, 200);
     }
 
     #[test]
