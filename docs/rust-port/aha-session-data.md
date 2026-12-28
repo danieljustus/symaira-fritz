@@ -24,15 +24,17 @@ The shared concrete TR-064 transport ceiling is **5 MiB** so it can carry the
 1. A fresh, non-sentinel cached SID is returned without a request.
 2. Missing or whitespace-only passwords fail before the transport is called.
 3. `/login_sid.lua?version=2` is fetched and a ready SID is cached.
-4. Otherwise the challenge is passed to `symfritz-core::auth`, which supports
+4. A positive `BlockTime` ends the login here, because the box allows no
+   attempt until then. Go answered the challenge anyway.
+5. Otherwise the challenge is passed to `symfritz-core::auth`, which supports
    both UTF-16LE MD5 and two-round PBKDF2-HMAC-SHA256 challenges.
-5. The username and response are sent in the second login request. Invalid SID
+6. The username and response are sent in the second login request. Invalid SID
    and positive `BlockTime` are reported separately.
-6. Cached SIDs expire after the configurable TTL (15 minutes by default) and
+7. Cached SIDs expire after the configurable TTL (15 minutes by default) and
    can be explicitly invalidated.
-7. An AHA HTTP 403 clears the SID, logs in once, and retries once. A second 403
+8. An AHA HTTP 403 clears the SID, logs in once, and retries once. A second 403
    is returned as `AhaForbiddenAfterRelogin`; there is no retry loop.
-8. `data.lua` does **not** retry or invalidate the SID on HTTP 403, matching Go
+9. `data.lua` does **not** retry or invalidate the SID on HTTP 403, matching Go
    `ScrapeDataLUA`; it returns `DataLuaHttpStatus(403)`.
 
 ## AHA/Homeauto contract

@@ -42,7 +42,8 @@ use symfritz_core::{
 use symfritz_mcp::{CancellationToken, Capabilities as McpCapabilities, Server as McpServer};
 use symfritz_tr064::{
     BlockingHttpTransport, Call as TrCall, Client as Tr064Client, CnonceSource, Diagnosis,
-    ErrorKind, Host, HttpTransportConfig, LogEvent, Service, Status, StatusFailure, TrafficData,
+    ErrorKind, Host, HttpTransportConfig, HttpTransportError, LogEvent, Service, Status,
+    StatusFailure, TrafficData,
 };
 use url::Url;
 
@@ -60,6 +61,7 @@ const EXIT_NO_AUTH: u8 = 3;
 /// Documented exit code for a canceled command (CLI-010 / MCP-004).
 const EXIT_CANCEL: u8 = 130;
 const LOGIN_HINT: &str = "Run: symfritz auth login";
+const TR064_HINT: &str = "Allow TR-064 on the box: Home Network → Network → Network Settings → \"Allow access for applications\"";
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MCP_CANCELLATION: OnceLock<CancellationToken> = OnceLock::new();
 
@@ -68,7 +70,7 @@ struct HandlerError {
     message: String,
     exit_code: u8,
     kind: &'static str,
-    hint: Option<&'static str>,
+    hint: Option<String>,
     status: bool,
     service: String,
     action: String,
@@ -77,8 +79,10 @@ struct HandlerError {
 
 impl HandlerError {
     fn new(exit_code: u8, kind: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            message: message.into(),
+            hint: connection_hint(&message),
+            message,
             exit_code,
             kind,
             ..Self::default()
@@ -91,7 +95,7 @@ impl HandlerError {
 
     fn auth(message: impl Into<String>) -> Self {
         Self {
-            hint: Some(LOGIN_HINT),
+            hint: Some(LOGIN_HINT.to_owned()),
             ..Self::new(EXIT_NO_AUTH, "auth", message)
         }
     }
@@ -112,7 +116,7 @@ impl HandlerError {
 
     /// The hint, unless the message already names the hinted command.
     fn extra_hint(&self) -> Option<&str> {
-        self.hint.filter(|hint| {
+        self.hint.as_deref().filter(|hint| {
             !self
                 .message
                 .contains(hint.strip_prefix("Run: ").unwrap_or(hint))
@@ -121,9 +125,15 @@ impl HandlerError {
 
     fn from_aha(context: &str, error: &AhaClientError) -> Self {
         match error {
+            // The box allows no login attempt until the block has ended.
+            AhaClientError::RateLimited(seconds) => Self {
+                hint: Some(format!(
+                    "Wait {seconds} seconds, then run: symfritz auth test"
+                )),
+                ..Self::auth(format!("{context}: {error}"))
+            },
             AhaClientError::NoCredential
             | AhaClientError::InvalidCredentials
-            | AhaClientError::RateLimited(_)
             | AhaClientError::AhaForbiddenAfterRelogin
             | AhaClientError::AhaHttpStatus { status: 401, .. } => {
                 Self::auth(format!("{context}: {error}"))
@@ -144,22 +154,40 @@ impl HandlerError {
         };
         let unauthorized = kind == "unauthorized";
         let (service, action, raw) = error.structured_fields();
+        let failure = Self::new(
+            if unauthorized {
+                EXIT_NO_AUTH
+            } else {
+                EXIT_OPERATION
+            },
+            kind,
+            format!("{context}: {error}"),
+        );
         Self {
-            hint: unauthorized.then_some(LOGIN_HINT),
+            hint: match kind {
+                "unauthorized" => Some(LOGIN_HINT.to_owned()),
+                "not_found" if !service.is_empty() => {
+                    Some(format!("This FRITZ!Box may not support {service}.{action}"))
+                }
+                _ => failure.hint,
+            },
             service,
             action,
             raw,
-            ..Self::new(
-                if unauthorized {
-                    EXIT_NO_AUTH
-                } else {
-                    EXIT_OPERATION
-                },
-                kind,
-                format!("{context}: {error}"),
-            )
+            ..failure
         }
     }
+}
+
+/// Names the next step when a request did not get an answer from the box.
+fn connection_hint(message: &str) -> Option<String> {
+    if let Some((_, host)) = message.split_once("certificate pin mismatch for ") {
+        return Some(format!(
+            "The box shows another certificate than before. Unless you replaced, reset or updated it, somebody may be intercepting the connection. To trust the new certificate, run: symfritz auth trust --reset {host}"
+        ));
+    }
+    (message.contains("request to ") && message.contains(" failed: "))
+        .then(|| "Run: symfritz doctor".to_owned())
 }
 
 impl std::fmt::Display for HandlerError {
@@ -1233,9 +1261,14 @@ fn execute_call(args: CallArgs, format: OutputFormat) -> Result<(), HandlerError
     let service = if let Some(service) = service_by_shortcut(&args.service) {
         service
     } else {
-        client.service_by_name(&args.service).map_err(|error| {
-            HandlerError::config(format!("unknown service {:?}: {error}", args.service))
-        })?
+        client
+            .service_by_name(&args.service)
+            .map_err(|error| match error {
+                symfritz_tr064::ClientError::Discovery(_) => {
+                    HandlerError::config(format!("unknown service {:?}: {error}", args.service))
+                }
+                error => HandlerError::from_client("service discovery failed", &error),
+            })?
     };
     let values = client
         .call(&service, &args.action, &arguments)
@@ -1429,21 +1462,24 @@ fn execute_auth_test(format: OutputFormat) -> Result<(), HandlerError> {
             "no credential: no password configured (run 'symfritz auth login')",
         ));
     }
-    let (session_ok, tr064_ok) = verify_credential(&config.box_config, &result.password);
+    let (session, tr064) = verify_credential(&config.box_config, &result.password)?;
+    let verdict = match &session {
+        Ok(()) => Ok(()),
+        Err(AhaClientError::InvalidCredentials) => Err(HandlerError::auth(
+            "invalid credential: credential rejected by box",
+        )),
+        Err(error) => Err(HandlerError::from_aha("credential not verified", error)),
+    };
     if format != OutputFormat::Text {
-        if !session_ok {
-            return Err(HandlerError::auth(
-                "invalid credential: credential rejected by box",
-            ));
-        }
+        verdict?;
         let payload = AuthTestOutput {
             ok: true,
             action: "auth_test",
             credential_source: result.source,
             host: &config.box_config.host,
             user: &config.box_config.user,
-            session_ok,
-            tr064_ok,
+            session_ok: true,
+            tr064_ok: tr064.is_ok(),
             valid: true,
         };
         print_structured(&payload, format)?;
@@ -1454,43 +1490,47 @@ fn execute_auth_test(format: OutputFormat) -> Result<(), HandlerError> {
         "Box:               {} (user {:?})",
         config.box_config.host, config.box_config.user
     );
-    println!(
-        "  {} Web session login (login_sid.lua)",
-        bool_glyph(session_ok)
-    );
-    println!("  {} TR-064 access (DeviceInfo)", bool_glyph(tr064_ok));
-    if !tr064_ok {
-        println!(
-            "\nNote: TR-064 must be enabled on the box: Home Network → Network →\nNetwork Settings → \"Allow access for applications\"."
-        );
-    }
-    if !session_ok {
-        return Err(HandlerError::auth(
-            "invalid credential: credential rejected by box",
-        ));
+    print_check("Web session login (login_sid.lua)", &session);
+    print_check("TR-064 access (DeviceInfo)", &tr064);
+    verdict?;
+    if let Err(error) = &tr064 {
+        if symfritz_tr064::error_kind(error) == ErrorKind::Unauthorized {
+            println!("\nNote: TR-064 needs a box user with the permission \"FRITZ!Box Settings\".");
+        } else {
+            println!("\nNote: {TR064_HINT}.");
+        }
     }
     println!("\nOK: credential is valid.");
     Ok(())
 }
 
-fn verify_credential(box_config: &BoxConfig, password: &str) -> (bool, bool) {
-    let session_ok = make_web(box_config, password)
-        .and_then(|mut client| {
-            client
-                .sid()
-                .map(|_| ())
-                .map_err(|_| HandlerError::operation("session"))
-        })
-        .is_ok();
-    let tr064_ok = make_tr064(box_config, password)
-        .and_then(|mut client| {
-            client
-                .call(&Service::device_info(), "GetInfo", &BTreeMap::new())
-                .map(|_| ())
-                .map_err(|_| HandlerError::operation("tr064"))
-        })
-        .is_ok();
-    (session_ok, tr064_ok)
+fn print_check(name: &str, result: &Result<(), impl Display>) {
+    match result {
+        Ok(()) => println!("  ✓ {name}"),
+        Err(error) => println!("  ✗ {name}: {error}"),
+    }
+}
+
+/// Tries the web login and TR-064 and keeps the reason if one of them fails.
+#[allow(clippy::type_complexity)]
+fn verify_credential(
+    box_config: &BoxConfig,
+    password: &str,
+) -> Result<
+    (
+        Result<(), AhaClientError>,
+        Result<(), symfritz_tr064::ClientError>,
+    ),
+    HandlerError,
+> {
+    let mut web = make_web(box_config, password)?;
+    let mut tr064 = make_tr064(box_config, password)?;
+    Ok((
+        web.sid().map(|_| ()),
+        tr064
+            .call(&Service::device_info(), "GetInfo", &BTreeMap::new())
+            .map(|_| ()),
+    ))
 }
 
 fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), HandlerError> {
@@ -1530,17 +1570,35 @@ fn execute_auth_login(args: AuthStoreArgs, format: OutputFormat) -> Result<(), H
     if password.trim().is_empty() {
         return Err(HandlerError::config("empty password"));
     }
-    let (session_ok, tr064_ok) = verify_credential(&config.box_config, &password);
-    if !session_ok {
-        return Err(HandlerError::auth("box rejected the password"));
+    let (session, tr064) = verify_credential(&config.box_config, &password)?;
+    match &session {
+        Ok(()) => {}
+        Err(AhaClientError::InvalidCredentials) => {
+            let user = &config.box_config.user;
+            return Err(HandlerError {
+                hint: Some(if user.is_empty() {
+                    "Check the password. If the box also asks for a user name, set 'user' in the config file.".to_owned()
+                } else {
+                    format!("Check the password and the user name {user:?}, then try again.")
+                }),
+                ..HandlerError::auth("box rejected the password")
+            });
+        }
+        Err(error) => {
+            return Err(HandlerError::from_aha(
+                "password not stored because it could not be verified",
+                error,
+            ));
+        }
     }
+    let tr064_ok = tr064.is_ok();
     let (backend, hint) = store_credential(&config.box_config, &password, &args)?;
     if format != OutputFormat::Text {
         let payload = AuthLoginOutput {
             ok: true,
             action: "auth_login",
             backend: &backend,
-            session_ok,
+            session_ok: true,
             tr064_ok,
             stored: true,
         };
@@ -1794,10 +1852,6 @@ fn prompt_line(prompt: &str, hidden: bool) -> Result<String, HandlerError> {
     }
 }
 
-fn bool_glyph(value: bool) -> &'static str {
-    if value { "✓" } else { "✗" }
-}
-
 struct FritzMcpCapabilities {
     firmware: firmware_cli::FirmwareClient,
     tr064: Tr064Client<BlockingHttpTransport, RandomCnonce>,
@@ -2019,14 +2073,37 @@ impl LazyFritzMcp {
         }
     }
 
-    fn connected(&mut self) -> Result<&mut FritzMcpCapabilities, String> {
-        if self.connected.is_none() {
-            self.connected = Some((self.connect)().map_err(mcp_connect_error)?);
+    /// Runs a tool on the shared connection.
+    fn run<V>(
+        &mut self,
+        tool: impl FnOnce(&mut FritzMcpCapabilities) -> Result<V, String>,
+    ) -> Result<V, String> {
+        let mut connected = match self.connected.take() {
+            Some(connected) => connected,
+            None => (self.connect)().map_err(mcp_connect_error)?,
+        };
+        let result = tool(&mut connected);
+        // The user corrects the password or the certificate pin outside of this
+        // process, so the next call has to read both again.
+        if !matches!(&result, Err(error) if is_rejection(error)) {
+            self.connected = Some(connected);
         }
-        self.connected
-            .as_mut()
-            .ok_or_else(|| "FRITZ!Box connection unavailable".to_owned())
+        result.map_err(|error| match connection_hint(&error) {
+            Some(hint) => format!("{error}. {hint}"),
+            None => error,
+        })
     }
+}
+
+/// Reports whether the box refused the login or showed another certificate.
+fn is_rejection(error: &str) -> bool {
+    [
+        "certificate pin mismatch",
+        "rejected the login",
+        "invalid credentials",
+    ]
+    .iter()
+    .any(|text| error.contains(text))
 }
 
 fn mcp_connect_error(error: HandlerError) -> String {
@@ -2044,19 +2121,19 @@ fn mcp_connect_error(error: HandlerError) -> String {
 
 impl McpCapabilities for LazyFritzMcp {
     fn firmware_status(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.firmware_status()
+        self.run(|fritz| fritz.firmware_status())
     }
     fn firmware_check(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.firmware_check()
+        self.run(|fritz| fritz.firmware_check())
     }
     fn firmware_install(&mut self, verify: bool) -> Result<serde_json::Value, String> {
-        self.connected()?.firmware_install(verify)
+        self.run(|fritz| fritz.firmware_install(verify))
     }
     fn status(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.status()
+        self.run(|fritz| fritz.status())
     }
     fn host_list(&mut self, active_only: bool) -> Result<serde_json::Value, String> {
-        self.connected()?.host_list(active_only)
+        self.run(|fritz| fritz.host_list(active_only))
     }
     fn host_get(
         &mut self,
@@ -2064,29 +2141,29 @@ impl McpCapabilities for LazyFritzMcp {
         mac: Option<&str>,
         ip: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        self.connected()?.host_get(name, mac, ip)
+        self.run(|fritz| fritz.host_get(name, mac, ip))
     }
     fn diagnose(&mut self, host: &str, ports: &[i64]) -> Result<serde_json::Value, String> {
-        self.connected()?.diagnose(host, ports)
+        self.run(|fritz| fritz.diagnose(host, ports))
     }
     fn mesh(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.mesh()
+        self.run(|fritz| fritz.mesh())
     }
     fn wlan_clients(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.wlan_clients()
+        self.run(|fritz| fritz.wlan_clients())
     }
     fn wake_on_lan(
         &mut self,
         host: Option<&str>,
         mac: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        self.connected()?.wake_on_lan(host, mac)
+        self.run(|fritz| fritz.wake_on_lan(host, mac))
     }
     fn home_list(&mut self) -> Result<serde_json::Value, String> {
-        self.connected()?.home_list()
+        self.run(|fritz| fritz.home_list())
     }
     fn home_switch(&mut self, ain: &str, on: bool) -> Result<serde_json::Value, String> {
-        self.connected()?.home_switch(ain, on)
+        self.run(|fritz| fritz.home_switch(ain, on))
     }
 }
 
@@ -2149,8 +2226,17 @@ fn make_transport(
         timeout: box_config.timeout(),
         ..HttpTransportConfig::new(origin.clone(), PinStore::new(pin_store))
     })
-    .map_err(|error| {
-        HandlerError::from_operation(&format!("failed to create {purpose} transport"), error)
+    .map_err(|error| match error {
+        HttpTransportError::UnknownHost(cause) => HandlerError {
+            hint: Some("Run: symfritz detect".to_owned()),
+            ..HandlerError::operation(format!(
+                "cannot find the box {:?}: {cause}",
+                box_config.host
+            ))
+        },
+        error => {
+            HandlerError::from_operation(&format!("failed to create {purpose} transport"), error)
+        }
     })?;
     // Share the signal handler's flag with every dispatch, so neither a
     // pending Digest challenge nor the SID login can turn into an
@@ -2494,6 +2580,33 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_certificate_names_the_command_that_accepts_it() {
+        let failure = "status failed: request to https://fritz.box:49443/upnp failed: completing TLS handshake: certificate pin mismatch for fritz.box";
+        let error = HandlerError::operation(failure);
+        let hint = error.extra_hint().unwrap();
+        assert!(
+            hint.ends_with("symfritz auth trust --reset fritz.box"),
+            "{hint}"
+        );
+        assert!(super::is_rejection(failure));
+    }
+
+    #[test]
+    fn mcp_connects_again_only_after_a_rejection() {
+        let rejected = symfritz_tr064::ClientError::SoapFault {
+            service: String::new(),
+            action: String::new(),
+            status: 401,
+            code: 0,
+            description: String::new(),
+        };
+        assert!(super::is_rejection(&format!("status: {rejected}")));
+        let rejected = symfritz_aha::ClientError::InvalidCredentials;
+        assert!(super::is_rejection(&format!("home_list: {rejected}")));
+        assert!(!super::is_rejection("host_get: no host named \"nas\""));
+    }
+
+    #[test]
     fn mcp_connect_error_appends_handler_hint_for_other_failures() {
         let message = super::mcp_connect_error(HandlerError::auth("no password configured"));
         assert_eq!(message, "no password configured. Run: symfritz auth login");
@@ -2789,7 +2902,7 @@ fn discover_box_with<R: DetectionRuntime>(
         format!(" or set SYMFRITZ_HOST={ip} (your default gateway)")
     });
     Err(HandlerError::operation(format!(
-        "discover: could not find a FRITZ!Box on the local network; run 'symfritz detect' to troubleshoot{hint}"
+        "discover: could not find a FRITZ!Box on the local network; connect to its network{hint}"
     )))
 }
 
@@ -3398,12 +3511,32 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
             None
         }
     };
-    let (mut discovery_ok, mut session_ok) = (false, false);
+    let mut next_step = None;
     if let Some(password) = credential {
-        let mut tr064 = make_tr064(&config.box_config, &password)?;
-        match tr064.discover() {
+        let discovery = make_tr064(&config.box_config, &password).and_then(|mut tr064| {
+            tr064.discover().map_err(|error| {
+                HandlerError::from_client("TR-064 discovery request failed", &error)
+            })
+        });
+        let session = make_web(&config.box_config, &password).and_then(|mut web| {
+            web.sid().map_err(|error| {
+                HandlerError::from_aha("FRITZ!Box session login failed", &error)
+            })?;
+            Ok(web)
+        });
+        next_step = match (&discovery, &session) {
+            (Err(_), Ok(_)) => Some(TR064_HINT.to_owned()),
+            (_, Err(error)) => Some(
+                error
+                    .hint
+                    .clone()
+                    .filter(|hint| !hint.contains("symfritz doctor"))
+                    .unwrap_or_else(|| "Run: symfritz detect".to_owned()),
+            ),
+            _ => None,
+        };
+        match &discovery {
             Ok(services) => {
-                discovery_ok = true;
                 add(
                     "box reachable",
                     "ok",
@@ -3424,31 +3557,19 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
                 }
             }
             Err(error) => {
-                add(
-                    "box reachable",
-                    "fail",
-                    format!("TR-064 discovery request failed: {error}"),
-                );
+                add("box reachable", "fail", error.message.clone());
                 add(
                     "TR-064 enabled",
                     "fail",
-                    format!("service description unavailable: {error}"),
+                    String::from("service description unavailable"),
                 );
             }
         }
-        let mut web = make_web(&config.box_config, &password)?;
-        match web.sid() {
-            Ok(_) => {
-                session_ok = true;
-                add("session login", "ok", String::from("session established"));
-            }
-            Err(error) => add(
-                "session login",
-                "fail",
-                format!("FRITZ!Box session login failed: {error}"),
-            ),
+        match &session {
+            Ok(_) => add("session login", "ok", String::from("session established")),
+            Err(error) => add("session login", "fail", error.message.clone()),
         }
-        if discovery_ok && session_ok {
+        if let (Ok(_), Ok(mut web)) = (discovery, session) {
             match web.devices() {
                 Ok(devices) if !devices.is_empty() => add(
                     "AHA endpoint",
@@ -3519,9 +3640,11 @@ fn execute_doctor(format: OutputFormat) -> Result<(), HandlerError> {
     if report.healthy {
         Ok(())
     } else {
-        let mut error = HandlerError::operation("doctor found failing checks");
-        error.status = true;
-        Err(error)
+        Err(HandlerError {
+            hint: next_step,
+            status: true,
+            ..HandlerError::operation("doctor found failing checks")
+        })
     }
 }
 

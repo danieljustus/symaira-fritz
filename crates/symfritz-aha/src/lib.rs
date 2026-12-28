@@ -256,9 +256,18 @@ impl<T: Transport, C: Clock> Client<T, C> {
         if is_valid_sid(&info.sid) {
             return self.cache_sid(info.sid);
         }
+        // The box allows no login attempt until the block has ended.
+        if info.block_time > 0 {
+            return Err(ClientError::RateLimited(info.block_time));
+        }
         let response = challenge_response(&info.challenge, &self.password)?;
         let user = self.user.clone();
-        let info = self.fetch_session(Some((&user, &response)))?;
+        let info = self
+            .fetch_session(Some((&user, &response)))
+            .map_err(|error| match error {
+                ClientError::LoginHttpStatus(401) => ClientError::InvalidCredentials,
+                error => error,
+            })?;
         if is_valid_sid(&info.sid) {
             return self.cache_sid(info.sid);
         }

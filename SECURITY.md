@@ -20,9 +20,9 @@ opening a public issue. You will get an acknowledgement within a few days.
   you need, not the admin account.
 - **TLS**: `use_tls = true` is enabled by default, securing TR-064 (port 49443)
   and web sessions (port 443) using Trust-On-First-Use (TOFU) SHA-256 SPKI
-  public key pinning stored in `~/.config/symfritz/pins.json`. An automatic
-  fallback to HTTP with a warning is performed if TLS endpoints (443/49443) do
-  not answer, preserving compatibility with boxes where TR-064 TLS is disabled.
+  public key pinning stored in `~/.config/symfritz/pins.json`. If the TLS
+  endpoints (443/49443) do not answer, symfritz stops. Only with
+  `allow_http_fallback = true` does it continue over HTTP, with a warning.
   `insecure_tls = true` can be set to disable certificate pinning for legacy
   setups, and `use_tls = false` disables TLS entirely.
 - **No telemetry**: the tool talks only to the configured box (and, for

@@ -135,15 +135,12 @@ symfritz auth test                              # show source + verify web login
 > rather than the admin account. TR-064 must be enabled on the box
 > (Home Network → Network → Network Settings → "Allow access for applications").
 
-### Debug logging
+### Troubleshooting
 
-For troubleshooting or attaching detailed diagnostics to a bug report, enable debug logging by setting the `SYMFRITZ_LOG_LEVEL=debug` environment variable:
-
-```bash
-SYMFRITZ_LOG_LEVEL=debug symfritz doctor
-```
-
-This emits request-level logs (method, redacted URL, and status code) for TR-064, session login, and service discovery requests while keeping credentials, passwords, and session IDs redacted.
+`symfritz doctor` checks the config file, the password, the connection and both
+logins, and names the next step if one of them fails. When you report a bug, add
+the output of `symfritz doctor --json`. It contains no password, but it does name
+your box address and your home directory.
 
 ### TLS & Certificate Pinning
 
@@ -152,11 +149,13 @@ and port 443 (web login). On first connection, symfritz records the box's
 certificate public key pin (TOFU) in `~/.config/symfritz/pins.json` and verifies
 it on subsequent calls.
 
-- If TLS endpoints do not answer (e.g. TR-064 TLS is disabled on the box), symfritz
-  automatically falls back to plain HTTP and emits a warning naming `use_tls`.
+- If the TLS endpoints do not answer (e.g. TR-064 TLS is disabled on the box),
+  symfritz stops with an error. Set `allow_http_fallback = true` to continue over
+  plain HTTP with a warning.
 - Set `use_tls = false` in `~/.config/symfritz/config.toml` to disable TLS entirely.
 - Set `insecure_tls = true` to skip certificate verification without pinning.
-- Use `symfritz auth trust --reset <host>` to reset a recorded certificate pin.
+- Use `symfritz auth trust --reset <host>` to reset a recorded certificate pin,
+  for example after a factory reset. The error message names this command.
 
 ## Usage
 
@@ -248,7 +247,8 @@ keep the token cost for the calling model low.
 The server starts without credentials and resolves the password on the first
 tool call. If that fails (for example while the SymVault session is locked),
 the call returns a tool error with the fix (`symvault unlock` or
-`SYMFRITZ_PASSWORD`), and the next call retries.
+`SYMFRITZ_PASSWORD`), and the next call retries. The same applies when the box
+rejects the login or shows a new certificate, so the server needs no restart.
 
 ### Registering in Hermes
 

@@ -173,8 +173,14 @@ fn invalid_sid_and_block_time_are_distinct_errors() {
             "<SessionInfo><SID>{INVALID_SID}</SID><Challenge>x</Challenge><BlockTime>42</BlockTime></SessionInfo>"
         ),
     );
-    let mut client = make_client(&clock, [Ok(challenged("x")), Ok(blocked)]);
+    let mut client = make_client(&clock, [Ok(challenged("x")), Ok(blocked.clone())]);
     assert_eq!(client.sid(), Err(ClientError::RateLimited(42)));
+
+    // The box may announce the block together with the challenge. It allows no
+    // login attempt until then, so none is sent.
+    let mut client = make_client(&clock, [Ok(blocked)]);
+    assert_eq!(client.sid(), Err(ClientError::RateLimited(42)));
+    assert_eq!(client.transport_mut().requests.len(), 1);
 }
 
 #[test]
@@ -217,6 +223,12 @@ fn login_non_success_and_transport_errors_are_preserved() {
     let clock = TestClock::new();
     let mut status = make_client(&clock, [Ok(response(500, "error"))]);
     assert_eq!(status.sid(), Err(ClientError::LoginHttpStatus(500)));
+
+    let mut rejected = make_client(
+        &clock,
+        [Ok(challenged("1234567z")), Ok(response(401, "error"))],
+    );
+    assert_eq!(rejected.sid(), Err(ClientError::InvalidCredentials));
 
     let mut transport = make_client(
         &clock,

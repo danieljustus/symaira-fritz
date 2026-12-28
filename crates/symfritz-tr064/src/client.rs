@@ -110,6 +110,11 @@ impl std::fmt::Display for ClientError {
                 write!(formatter, "discover: tr64desc.xml returned HTTP {status}")
             }
             Self::SoapFault {
+                status: 401,
+                code: 0,
+                ..
+            } => formatter.write_str("the box rejected the login (HTTP 401)"),
+            Self::SoapFault {
                 status,
                 code,
                 description,

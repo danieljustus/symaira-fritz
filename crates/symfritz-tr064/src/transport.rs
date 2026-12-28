@@ -99,15 +99,29 @@ impl fmt::Debug for HttpTransportConfig {
 #[derive(Debug)]
 pub enum HttpTransportError {
     InvalidOrigin(SafeUrlError),
-    InvalidRequestUrl { url: String, source: SafeUrlError },
-    EndpointUnavailable { url: String, message: String },
-    Request { url: String, message: String },
+    /// The configured host name has no address.
+    UnknownHost(String),
+    InvalidRequestUrl {
+        url: String,
+        source: SafeUrlError,
+    },
+    EndpointUnavailable {
+        url: String,
+        message: String,
+    },
+    Request {
+        url: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for HttpTransportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidOrigin(error) => write!(formatter, "invalid configured origin: {error}"),
+            Self::UnknownHost(message) => {
+                write!(formatter, "could not resolve configured origin: {message}")
+            }
             Self::InvalidRequestUrl { url, source } => {
                 write!(formatter, "unsafe request URL {url}: {source}")
             }
@@ -940,11 +954,9 @@ fn resolve_local_origin(origin: &Url) -> Result<(String, Vec<SocketAddr>), HttpT
     let port = origin.port_or_known_default().ok_or_else(|| {
         HttpTransportError::InvalidOrigin(SafeUrlError::Invalid("origin has no port".to_owned()))
     })?;
-    let addresses = origin.socket_addrs(|| Some(port)).map_err(|error| {
-        HttpTransportError::InvalidOrigin(SafeUrlError::Invalid(format!(
-            "could not resolve configured origin: {error}"
-        )))
-    })?;
+    let addresses = origin
+        .socket_addrs(|| Some(port))
+        .map_err(|error| HttpTransportError::UnknownHost(error.to_string()))?;
     if addresses.is_empty() {
         return Err(HttpTransportError::InvalidOrigin(SafeUrlError::Invalid(
             "configured origin resolved to no addresses".to_owned(),
