@@ -236,6 +236,19 @@ class CliDifferentialTests(unittest.TestCase):
                 policy=self.policy,
             )
 
+    def test_usage_line_policy_accepts_exactly_one_added_line(self) -> None:
+        def strip(case: str, stderr: bytes) -> object:
+            return MODULE._without_usage_line(case, MODULE.Result(1, b"", stderr), self.policy)
+
+        message = b"Error: accepts 1 arg(s), received 0\n"
+        usage = b"Usage: symfritz dial [OPTIONS] <number>\n"
+        self.assertEqual(strip("dial-missing-number", message + usage).stderr, message)
+        for stderr in (message, message + usage + b"more\n"):
+            with self.assertRaisesRegex(AssertionError, "exactly one usage line"):
+                strip("dial-missing-number", stderr)
+        with self.assertRaisesRegex(AssertionError, "not covered"):
+            strip("status-json", message + usage)
+
     def test_config_template_policy_requires_exact_opt_in_block(self) -> None:
         before = b"use_tls = true\n\ninsecure_tls = false\n"
         insert = (

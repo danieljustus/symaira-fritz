@@ -140,7 +140,8 @@ case-scoped, and only those declared differences are normalized. The retained
 changes are: opt-in HTTP fallback and its config block; advertised guest-WLAN
 discovery; a single combined AHA home-list fetch with an empty absent collection; post-filter call limits;
 device-local call/log clocks; traffic rates in bits per second; current FRITZ!OS mesh UID aliases; strict host
-selector and MCP boolean validation; clean structured CLI errors; and the
+selector and MCP boolean validation; clean structured CLI errors; a usage line
+below rejected arguments; and the
 documented Rust-only structured mutation output. All unspecified bytes,
 fields, request routes, SOAP actions, arguments, ordering, and modes remain
 strict comparisons.

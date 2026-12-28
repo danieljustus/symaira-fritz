@@ -742,6 +742,25 @@ _DIRECT_CASE_BINDINGS: dict[str, frozenset[str]] = {
     "CLI-DNS-EXTENSION": frozenset({"dns-help-extension"}),
     "CLI-HOSTS-PIN-EXTENSION": frozenset({"hosts-pin-help-extension"}),
     "CLI-FIRST-RUN-LOGIN": frozenset({"first-run-root-help"}),
+    "CLI-USAGE-LINE": frozenset({
+        "call-missing-service-and-action",
+        "call-missing-action",
+        "scrape-missing-page",
+        "diagnose-missing-host",
+        "diagnose-excess-host",
+        "diagnose-router-invalid-port",
+        "dial-missing-number",
+        "dial-excess-number",
+        "home-switch-missing-args",
+        "home-switch-missing-state",
+        "home-temp-missing-args",
+        "hosts-get-excess-name",
+        "wol-excess-host",
+        "completion-bash-excess-arg",
+        "unknown-command",
+        "invalid-port",
+        "invalid-duration",
+    }),
 }
 
 
@@ -1918,6 +1937,16 @@ def parse_validation(root: Path) -> list[dict[str, Any]]:
     return values
 
 
+def _without_usage_line(case: str, result: Result, policy: dict[str, Any]) -> Result:
+    """Rust adds the usage line of the command; everything above it must match Go."""
+    _require_target_case(policy, "CLI-USAGE-LINE", case, case)
+    message, usage, rest = result.stderr.partition(b"Usage: symfritz ")
+    if not usage or rest.count(b"\n") != 1:
+        raise AssertionError(f"{case}: expected exactly one usage line: {result.stderr!r}")
+    _mark_policy_case(policy, "CLI-USAGE-LINE", case, case)
+    return Result(result.code, result.stdout, message)
+
+
 def config_setup(home: Path, content: str) -> None:
     path = home / ".config" / "symfritz"; path.mkdir(parents=True)
     (path / "config.toml").write_text(content)
@@ -2386,7 +2415,7 @@ def run_suite(go: str, rust: str, root: Path) -> None:
                 raise AssertionError("traffic watch corresponding snapshots mismatch")
             print("PASS traffic-watch-json-cancel")
         for case in parse_validation(root):
-            args = [str(value) for value in case["args"]]; assert_bytes(str(case["id"]), run(go, args), run(rust, args)); print(f"PASS {case['id']}")
+            args = [str(value) for value in case["args"]]; assert_bytes(str(case["id"]), run(go, args), _without_usage_line(str(case["id"]), run(rust, args), policy)); print(f"PASS {case['id']}")
         # Doctor is deterministic in both directions: a healthy configured box and a missing-config failure.
         healthy = "[box]\nhost = \"%s:%d\"\nuser = \"%s\"\nuse_tls = false\ntimeout_seconds = 1\n" % (PRIVATE_IP, PORT, USER)
         def setup_healthy(home: Path) -> None:

@@ -223,7 +223,11 @@ fn generated_argument_cases_match_go_fixtures_byte_for_byte() {
             case.id
         );
         assert_eq!(output.stdout, case.stdout.as_bytes(), "{} stdout", case.id);
-        assert_eq!(output.stderr, case.stderr.as_bytes(), "{} stderr", case.id);
+        // The usage line is an approved addition to the Go message.
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let (message, usage) = stderr.split_once("Usage: symfritz ").unwrap();
+        assert_eq!(message, case.stderr, "{} stderr", case.id);
+        assert_eq!(usage.lines().count(), 1, "{} usage", case.id);
     }
 }
 
@@ -380,7 +384,10 @@ fn diagnose_parser_preserves_extra_positional_error() {
         .collect::<Vec<_>>();
     match symfritz_cli::cli::parse_args(&args) {
         Err(symfritz_cli::cli::ParseError::Invalid(message)) => {
-            assert_eq!(message, "accepts 1 arg(s), received 2");
+            assert_eq!(
+                message,
+                "accepts 1 arg(s), received 2\nUsage: symfritz diagnose <host> [flags]"
+            );
         }
         other => panic!("expected the Go-compatible positional error, got {other:?}"),
     }
@@ -519,9 +526,10 @@ fn selector_validation_rejects_zero_and_multiple_cli_selectors_before_execution(
             "selector validation wrote output before execution: {args:?}: {}",
             String::from_utf8_lossy(&output.stdout)
         );
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            expected,
+            stderr.split("Usage: ").next(),
+            Some(expected),
             "selector stderr mismatch: {args:?}"
         );
     }

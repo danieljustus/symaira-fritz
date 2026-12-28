@@ -349,14 +349,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Some(Command::Diagnose(args)) = &cli.command
-        && args.host.is_none()
-        && args.command.is_none()
-    {
-        eprintln!("Error: accepts 1 arg(s), received 0");
-        return ExitCode::from(2);
-    }
-
     let format = match resolve_output_format(&cli.output, cli.json) {
         Ok(format) => format,
         Err(message) => {

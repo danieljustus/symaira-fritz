@@ -5,7 +5,12 @@
 //! This module owns parsing and help metadata only. Network, credential, MCP,
 //! and filesystem handlers belong to later port slices.
 
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use std::error::Error as _;
+
+use clap::{
+    Args, CommandFactory, Parser, Subcommand,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -278,16 +283,18 @@ pub struct InitArgs {
 pub struct FormatArgs {}
 
 #[derive(Debug, Args)]
-#[command(override_usage = "symfritz diagnose <host> [flags]\n  symfritz diagnose [command]")]
+#[command(
+    override_usage = "symfritz diagnose <host> [flags]\n  symfritz diagnose [command]",
+    subcommand_negates_reqs = true
+)]
 pub struct DiagnoseArgs {
-    #[arg(value_name = "host")]
+    #[arg(value_name = "host", required = true)]
     pub host: Option<String>,
     #[arg(
         long = "port",
         value_name = "port",
         value_delimiter = ',',
-        num_args = 1..,
-        value_parser = clap::value_parser!(u16).range(1..=65535),
+        value_parser = parse_port,
         help = "TCP port to probe (repeatable; replaces default ports 22, 5900, 8001)"
     )]
     pub ports: Vec<u16>,
@@ -310,8 +317,7 @@ pub struct RouterDiagnoseArgs {
         long = "port",
         value_name = "port",
         value_delimiter = ',',
-        num_args = 1..,
-        value_parser = clap::value_parser!(u16).range(1..=65535),
+        value_parser = parse_port,
         help = "TCP port to probe (repeatable; replaces router defaults 49000, 49443, 80, 443)"
     )]
     pub ports: Vec<u16>,
@@ -335,7 +341,7 @@ pub struct DnsArgs {
 
 #[derive(Debug, Args)]
 pub struct OneArg {
-    #[arg(value_name = "nummer")]
+    #[arg(value_name = "number")]
     pub number: String,
 }
 
@@ -414,6 +420,9 @@ pub struct LogArgs {
     #[arg(
         long = "filter",
         default_value = "all",
+        value_parser = ["all", "sys", "net", "fon", "wlan", "usb"],
+        ignore_case = true,
+        hide_possible_values = true,
         help = "Filter by category (all, sys, net, fon, wlan, usb)"
     )]
     pub filter: String,
@@ -502,11 +511,22 @@ pub struct WolArgs {
     pub mac: Option<String>,
 }
 
+fn parse_port(value: &str) -> Result<u16, String> {
+    let port: i64 = value
+        .parse()
+        .map_err(|_| format!("strconv.Atoi: parsing {value:?}: invalid syntax"))?;
+    u16::try_from(port)
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "want a port from 1 to 65535".to_owned())
+}
+
 /// Parse the Go-compatible duration forms used by `--interval`.
 fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
+    let invalid = || format!("time: invalid duration {value:?}");
     let mut rest = value.trim();
     if rest.is_empty() {
-        return Err("duration must not be empty".to_owned());
+        return Err(invalid());
     }
     let mut total_nanos = 0.0_f64;
     while !rest.is_empty() {
@@ -514,16 +534,17 @@ fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
             .find(|character: char| !character.is_ascii_digit() && character != '.')
             .unwrap_or(rest.len());
         if number_end == 0 {
-            return Err(format!("invalid duration: {value:?}"));
+            return Err(invalid());
         }
-        let number: f64 = rest[..number_end]
-            .parse()
-            .map_err(|_| format!("invalid duration: {value:?}"))?;
+        let number: f64 = rest[..number_end].parse().map_err(|_| invalid())?;
         rest = &rest[number_end..];
+        if rest.is_empty() {
+            return Err(format!("time: missing unit in duration {value:?}"));
+        }
         let unit = ["ns", "us", "µs", "ms", "s", "m", "h"]
             .iter()
             .find(|unit| rest.starts_with(**unit))
-            .ok_or_else(|| format!("invalid duration: {value:?}"))?;
+            .ok_or_else(|| format!("time: unknown unit in duration {value:?}"))?;
         let multiplier = match *unit {
             "ns" => 1.0,
             "us" | "µs" => 1_000.0,
@@ -537,7 +558,7 @@ fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
         rest = &rest[unit.len()..];
     }
     if !total_nanos.is_finite() || total_nanos < 0.0 {
-        return Err(format!("invalid duration: {value:?}"));
+        return Err(invalid());
     }
     let nanos = total_nanos.round() as u128;
     if nanos > u64::MAX as u128 {
@@ -561,20 +582,14 @@ pub enum ParseError {
 /// Help is returned separately so the binary can preserve Cobra's stdout/zero
 /// exit contract instead of treating clap's `DisplayHelp` as an error.
 pub fn parse_args(args: &[String]) -> Result<Cli, ParseError> {
-    // Cobra recognizes help before validating required positionals, including
-    // for trailing-argument commands such as `call --help`.
-    let asks_for_help = args
-        .iter()
-        .skip(1)
-        .any(|arg| arg == "--help" || arg == "-h");
-    if !asks_for_help && let Some(message) = go_validation_error(args) {
-        return Err(ParseError::Invalid(message.to_owned()));
-    }
     let cli = Cli::try_parse_from(args).map_err(|error| match error.kind() {
-        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+        // A command group without a command explains itself.
+        ErrorKind::DisplayHelp
+        | ErrorKind::DisplayVersion
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             ParseError::Help(error.render().to_string())
         }
-        _ => ParseError::Invalid(error.to_string()),
+        _ => ParseError::Invalid(input_error(args, &error)),
     })?;
     // Selector groups are validated on the parsed values so the invariant
     // holds wherever the global output flags (`--json`, `--output json`,
@@ -598,9 +613,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, ParseError> {
 /// relative to the command and of `--flag=value` spelling, which a
 /// raw-position scan of the argument list cannot guarantee. Validation runs
 /// inside `parse_args`, so zero and multiple selectors are rejected before
-/// credentials or the router are touched. Excess positionals keep their
-/// Go-compatible message in `go_validation_error`, which runs before clap
-/// consumes the value slots.
+/// credentials or the router are touched.
 fn selector_validation_error(cli: &Cli) -> Option<&'static str> {
     match &cli.command {
         Some(Command::Hosts(
@@ -631,121 +644,105 @@ fn selector_validation_error(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-fn diagnose_positionals(args: &[String]) -> Vec<&str> {
+/// Finds the command that the arguments address, and its positionals.
+fn addressed_command(args: &[String]) -> (clap::Command, Vec<&str>) {
+    let mut command = Cli::command();
+    command.build();
     let mut positionals = Vec::new();
-    let mut skip_next = false;
-    let mut positional_only = false;
-    for argument in args.iter().skip(1) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if positional_only {
-            positionals.push(argument.as_str());
-            continue;
-        }
+    let mut rest = args.iter().skip(1).map(String::as_str);
+    while let Some(argument) = rest.next() {
         if argument == "--" {
-            positional_only = true;
-        } else if matches!(argument.as_str(), "--json" | "--help" | "-h")
-            || argument.starts_with("--output=")
-            || argument.starts_with("--port=")
+            positionals.extend(rest);
+            break;
+        } else if argument.starts_with('-') {
+            let takes_value = command.get_arguments().any(|known| {
+                known.get_long().is_some()
+                    && known.get_long() == argument.strip_prefix("--")
+                    && known.get_action().takes_values()
+            });
+            if takes_value {
+                rest.next();
+            }
+        } else if positionals.is_empty()
+            && let Some(next) = command.find_subcommand(argument).cloned()
         {
-            continue;
-        } else if matches!(argument.as_str(), "--output" | "--port") {
-            skip_next = true;
-        } else if !argument.starts_with('-') {
-            positionals.push(argument.as_str());
-        }
-    }
-    positionals
-}
-
-fn without_output_flags(args: &[String]) -> Vec<String> {
-    let mut filtered = Vec::with_capacity(args.len());
-    let mut skip_next = false;
-    for argument in args {
-        if skip_next {
-            skip_next = false;
-        } else if argument == "--json" || argument.starts_with("--output=") {
-            continue;
-        } else if argument == "--output" {
-            skip_next = true;
+            command = next;
         } else {
-            filtered.push(argument.clone());
+            positionals.push(argument);
         }
     }
-    filtered
+    (command, positionals)
 }
 
-fn go_validation_error(args: &[String]) -> Option<&'static str> {
-    let all_args = args;
-    let args = args.get(1..)?;
-    if args.first().is_some_and(|command| command == "diagnose") {
-        let positionals = diagnose_positionals(args);
-        if positionals.len() == 2 && positionals[0] != "router" {
-            return Some("accepts 1 arg(s), received 2");
-        }
-    }
-    let filtered_args = without_output_flags(all_args);
-    let args = filtered_args.get(1..)?;
-    let error = match args {
-        [command] if command == "call" => "requires at least 2 arg(s), only received 0",
-        [command, _service] if command == "call" => "requires at least 2 arg(s), only received 1",
-        [command] if command == "scrape" => "requires at least 1 arg(s), only received 0",
-        [command] if command == "diagnose" => "accepts 1 arg(s), received 0",
-        [command, subcommand, flag, value]
-            if command == "diagnose"
-                && subcommand == "router"
-                && flag == "--port"
-                && value == "wat" =>
-        {
-            "invalid argument \"wat\" for \"--port\" flag: strconv.Atoi: parsing \"wat\": invalid syntax"
-        }
-        [command] if command == "dial" => "accepts 1 arg(s), received 0",
-        [command, _, _] if command == "dial" => "accepts 1 arg(s), received 2",
-        [command, subcommand] if command == "home" && subcommand == "switch" => {
-            "accepts 2 arg(s), received 0"
-        }
-        [command, subcommand, _] if command == "home" && subcommand == "switch" => {
-            "accepts 2 arg(s), received 1"
-        }
-        [command, subcommand] if command == "home" && subcommand == "temp" => {
-            "accepts 2 arg(s), received 0"
-        }
-        [command, subcommand, name, extra]
-            if command == "hosts"
-                && subcommand == "get"
-                && !name.starts_with('-')
-                && !extra.starts_with('-') =>
-        {
-            "accepts at most 1 arg(s), received 2"
-        }
-        [command, host, extra]
-            if command == "wol" && !host.starts_with('-') && !extra.starts_with('-') =>
-        {
-            "accepts at most 1 arg(s), received 2"
-        }
-        [command, subcommand, extra]
-            if command == "completion" && subcommand == "bash" && extra == "extra" =>
-        {
-            "unknown command \"extra\" for \"symfritz completion bash\""
-        }
-        [command] if command == "not-a-command" => {
-            "unknown command \"not-a-command\" for \"symfritz\""
-        }
-        [command, _, flag, value]
-            if command == "diagnose" && flag == "--port" && value == "wat" =>
-        {
-            "invalid argument \"wat\" for \"--port\" flag: strconv.Atoi: parsing \"wat\": invalid syntax"
-        }
-        [command, flag, value]
-            if command == "traffic" && flag == "--interval" && value == "wat" =>
-        {
-            "invalid argument \"wat\" for \"--interval\" flag: time: invalid duration \"wat\""
-        }
-        _ => return None,
+/// Says what is wrong with the arguments, in the words of the frozen CLI
+/// contract, and adds the usage line of the command.
+fn input_error(args: &[String], error: &clap::Error) -> String {
+    let context = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => text.clone(),
+        Some(ContextValue::Strings(texts)) => texts.join(", "),
+        _ => String::new(),
     };
-    Some(error)
+    let (mut command, positionals) = addressed_command(args);
+    let slots: Vec<_> = command.get_positionals().collect();
+    let required = slots.iter().filter(|slot| slot.is_required_set()).count();
+    let open_ended = slots.iter().any(|slot| {
+        slot.get_num_args()
+            .is_some_and(|range| range.max_values() == usize::MAX)
+    });
+    let (accepted, given) = (slots.len(), positionals.len());
+    // clap names a flag with its value, as in "--port <port>".
+    let argument = context(ContextKind::InvalidArg);
+    let argument = argument.split_whitespace().next().unwrap_or_default();
+    let problem = match error.kind() {
+        ErrorKind::MissingRequiredArgument if given < required && open_ended => {
+            format!("requires at least {required} arg(s), only received {given}")
+        }
+        ErrorKind::MissingRequiredArgument if given < required => {
+            format!("accepts {required} arg(s), received {given}")
+        }
+        ErrorKind::UnknownArgument if argument.starts_with('-') => {
+            format!("unknown flag: {argument}")
+        }
+        ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand
+            if given > accepted && !open_ended =>
+        {
+            if accepted == 0 {
+                let name = command.get_bin_name().unwrap_or("symfritz");
+                format!("unknown command {:?} for {name:?}", positionals[0])
+            } else if required == accepted {
+                format!("accepts {accepted} arg(s), received {given}")
+            } else {
+                format!("accepts at most {accepted} arg(s), received {given}")
+            }
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+            let value = context(ContextKind::InvalidValue);
+            let reason = error.source().map_or_else(
+                || format!("want {}", context(ContextKind::ValidValue)),
+                ToString::to_string,
+            );
+            match argument.starts_with("--") {
+                true if value.is_empty() => format!("flag needs an argument: {argument}"),
+                true => format!("invalid argument {value:?} for {argument:?} flag: {reason}"),
+                false => format!("invalid argument {value:?} for {argument}: {reason}"),
+            }
+        }
+        _ => {
+            let text = error.to_string();
+            return text.trim_start_matches("error: ").trim_end().to_owned();
+        }
+    };
+    let mut lines = vec![problem];
+    lines.extend(
+        [ContextKind::SuggestedSubcommand, ContextKind::SuggestedArg]
+            .into_iter()
+            .map(context)
+            .find(|similar| !similar.is_empty())
+            .map(|similar| format!("Did you mean {similar}?")),
+    );
+    let usage = command.render_usage().to_string();
+    lines.extend(usage.lines().next().map(str::to_owned));
+    lines.join("\n")
 }
 
 /// Command tree constructor used by the binary and contract tests.

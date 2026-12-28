@@ -71,3 +71,106 @@ fn an_unreachable_box_is_not_reported_as_a_wrong_password() {
         assert!(error.contains("symfritz detect"), "doctor: {error}");
     }
 }
+
+#[test]
+fn wrong_input_names_the_problem_and_the_usage() {
+    let home = Home::new();
+    let port = "Usage: symfritz diagnose <host> [flags]";
+    for (args, problem, more) in [
+        (
+            &["staus"][..],
+            "unknown command \"staus\" for \"symfritz\"",
+            "status",
+        ),
+        (
+            &["hosts", "lst"],
+            "unknown command \"lst\" for \"symfritz hosts\"",
+            "list",
+        ),
+        (
+            &["home", "temp", "12345"],
+            "accepts 2 arg(s), received 1",
+            "Usage: symfritz home temp [OPTIONS] <ain> <celsius|on|off>",
+        ),
+        (
+            &["--output", "json", "dial", "1", "2", "3"],
+            "accepts 1 arg(s), received 3",
+            "Usage: symfritz dial [OPTIONS] <number>",
+        ),
+        (
+            &["status", "--wat"],
+            "unknown flag: --wat",
+            "Usage: symfritz status [OPTIONS]",
+        ),
+        (
+            &["status", "--wat", "extra"],
+            "unknown flag: --wat",
+            "Usage: symfritz status [OPTIONS]",
+        ),
+        (
+            &["traffic", "--interval", "5"],
+            "invalid argument \"5\" for \"--interval\" flag: time: missing unit in duration \"5\"",
+            "Usage: symfritz traffic [OPTIONS]",
+        ),
+        (
+            &["diagnose", "nas", "--port", "abc"],
+            "invalid argument \"abc\" for \"--port\" flag: strconv.Atoi: parsing \"abc\": invalid syntax",
+            port,
+        ),
+        (
+            &["diagnose", "nas", "--port", "99999"],
+            "invalid argument \"99999\" for \"--port\" flag: want a port from 1 to 65535",
+            port,
+        ),
+        (
+            &["log", "--filter", "wifi"],
+            "invalid argument \"wifi\" for \"--filter\" flag: want all, sys, net, fon, wlan, usb",
+            "Usage: symfritz log [OPTIONS]",
+        ),
+    ] {
+        let output = home.run("127.0.0.1:9", args);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {error}");
+        assert_eq!(
+            error.lines().next(),
+            Some(format!("Error: {problem}").as_str()),
+            "{args:?}"
+        );
+        assert!(error.contains(more), "{args:?}: {error}");
+    }
+    for group in ["hosts", "home"] {
+        let output = home.run("127.0.0.1:9", &[group]);
+        assert_eq!(output.status.code(), Some(0), "{group}");
+        assert!(output.stderr.is_empty(), "{group}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("list"));
+    }
+}
+
+#[test]
+fn a_port_flag_takes_one_value_and_leaves_the_host_alone() {
+    let parse = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+        match symfritz_cli::cli::parse_args(&args).unwrap().command {
+            Some(symfritz_cli::cli::Command::Diagnose(args)) => (args.host, args.ports),
+            other => panic!("unexpected command {other:?}"),
+        }
+    };
+    let expected = (Some("nas".to_owned()), vec![22, 80]);
+    for args in [
+        &[
+            "symfritz", "diagnose", "--port", "22", "--port", "80", "nas",
+        ][..],
+        &["symfritz", "diagnose", "--port", "22,80", "nas"],
+        &[
+            "symfritz",
+            "diagnose",
+            "nas",
+            "--port=22",
+            "--port",
+            "80",
+            "--json",
+        ],
+    ] {
+        assert_eq!(parse(args), expected, "{args:?}");
+    }
+}

@@ -746,6 +746,49 @@
           "--locked"
         ]
       }
+    },
+    {
+      "id": "CLI-USAGE-LINE",
+      "scope": {
+        "kind": "argument-error-usage",
+        "cases": [
+          "call-missing-service-and-action",
+          "call-missing-action",
+          "scrape-missing-page",
+          "diagnose-missing-host",
+          "diagnose-excess-host",
+          "diagnose-router-invalid-port",
+          "dial-missing-number",
+          "dial-excess-number",
+          "home-switch-missing-args",
+          "home-switch-missing-state",
+          "home-temp-missing-args",
+          "hosts-get-excess-name",
+          "wol-excess-host",
+          "completion-bash-excess-arg",
+          "unknown-command",
+          "invalid-port",
+          "invalid-duration"
+        ]
+      },
+      "surface": "stderr of rejected arguments",
+      "reason": "Rust adds the usage line of the command below the unchanged Go message, because the message counts the arguments without naming the missing one.",
+      "rationale": "Rust adds the usage line of the command below the unchanged Go message, because the message counts the arguments without naming the missing one.",
+      "test": "crates/symfritz-cli/tests/cli_contract.rs::generated_argument_cases_match_go_fixtures_byte_for_byte",
+      "rust_assertion": {
+        "path": "crates/symfritz-cli/tests/cli_contract.rs",
+        "test": "generated_argument_cases_match_go_fixtures_byte_for_byte",
+        "command": [
+          "cargo",
+          "test",
+          "-p",
+          "symfritz-cli",
+          "--test",
+          "cli_contract",
+          "generated_argument_cases_match_go_fixtures_byte_for_byte",
+          "--locked"
+        ]
+      }
     }
   ]
 }

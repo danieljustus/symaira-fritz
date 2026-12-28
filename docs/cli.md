@@ -782,7 +782,7 @@ symfritz diagnose router [flags]
 Instruct the FRITZ!Box to dial a phone number
 
 ```
-symfritz dial <nummer> [flags]
+symfritz dial <number> [flags]
 ```
 
 ### Options
